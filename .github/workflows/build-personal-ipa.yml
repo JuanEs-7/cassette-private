@@ -43,8 +43,7 @@ jobs:
       - name: Archive unsigned iOS app
         run: |
           set -o pipefail
-          BASE_VER=$(grep -m1 'MARKETING_VERSION =' Cassette.xcodeproj/project.pbxproj | sed -E 's/.*= *([0-9]+\.[0-9]+).*/\1/')
-          APP_VERSION="${BASE_VER:-1.12}.${{ github.run_number }}"
+          APP_VERSION="1.13.${{ github.run_number }}"
           echo "Building Cassette version $APP_VERSION (build ${{ github.run_number }})..."
           xcodebuild \
             -project Cassette.xcodeproj \

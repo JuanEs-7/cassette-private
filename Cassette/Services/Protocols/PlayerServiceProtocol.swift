@@ -35,6 +35,8 @@ protocol PlayerServiceProtocol: AnyObject, Sendable {
     func restoreSession() async
     /// On launch or eligible focus, restores the queue saved by another Cassette installation.
     func restoreFromOtherDevice() async -> Bool
+    /// Ensures the audio engine is genuinely playing `tracks[startIndex]` (avoiding silent `resume()` no-ops).
+    func ensureJamPlayback(tracks: [DisplayableSong], startIndex: Int) async throws
     func handleNetworkRestored() async
     /// Starts live stream playback of an Internet Radio Station.
     /// Clears the current queue's playing state but preserves the queue itself.
@@ -73,4 +75,8 @@ protocol PlayerServiceProtocol: AnyObject, Sendable {
 
 extension PlayerServiceProtocol {
     func restoreFromOtherDevice() async -> Bool { false }
+    /// Ensures the audio engine is genuinely playing `tracks[startIndex]` (avoiding silent `resume()` no-ops).
+    func ensureJamPlayback(tracks: [DisplayableSong], startIndex: Int) async throws {
+        try await play(tracks: tracks, startIndex: startIndex)
+    }
 }

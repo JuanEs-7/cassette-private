@@ -230,6 +230,33 @@ actor PlayerService: PlayerServiceProtocol {
         jamSessionManager = manager
     }
 
+    /// Called by JamBridge under `JamPlaybackOrigin.isApplyingRemoteState == true`.
+    /// Only calls `audioPlayer.resume()` when AudioStreaming is genuinely `.paused`; otherwise
+    /// re-starts playback cleanly via `play(tracks:startIndex:)` so a cold/stopped engine never stays silent.
+    func ensureJamPlayback(tracks: [DisplayableSong], startIndex: Int) async throws {
+        guard tracks.indices.contains(startIndex) else { return }
+        let targetId = tracks[startIndex].id
+        let currentId = await MainActor.run { state.currentTrack?.id }
+
+        if currentId == targetId {
+            if audioPlayer.state == .paused {
+                await resume()
+                return
+            }
+            if audioPlayer.state == .playing || audioPlayer.state == .buffering {
+                await MainActor.run {
+                    if state.queue.map(\.id) != tracks.map(\.id) || state.currentIndex != startIndex {
+                        state.queue = tracks
+                        state.currentIndex = startIndex
+                    }
+                    state.playbackState = .playing
+                }
+                return
+            }
+        }
+        try await play(tracks: tracks, startIndex: startIndex, markShuffled: false)
+    }
+
     // MARK: - Play
 
     func play(tracks: [DisplayableSong], startIndex: Int) async throws {
