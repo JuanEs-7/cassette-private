@@ -95,6 +95,15 @@ struct SettingsView: View {
                 }
             }
             NavigationLink {
+                LyricBridgeSettingsView()
+            } label: {
+                Label {
+                    Text(verbatim: "LyricBridge")
+                } icon: {
+                    SettingsIcon(systemImage: "translate", color: .purple)
+                }
+            }
+            NavigationLink {
                 ExternalProvidersSettingsView()
             } label: {
                 Label {

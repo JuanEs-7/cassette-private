@@ -162,6 +162,24 @@ actor LyricsService {
         targetLanguage: String,
         expectedLineCount: Int
     ) async -> [String]? {
+        await cachedTranslationLayers(
+            forSongId: songId,
+            serverId: serverId,
+            sourceLanguage: sourceLanguage,
+            targetLanguage: targetLanguage,
+            expectedLineCount: expectedLineCount
+        )?.translations
+    }
+
+    /// Reads both translated and romanized layers from SwiftData.
+    /// Backwards-compatible with older `[String]` payloads stored before romanization support.
+    func cachedTranslationLayers(
+        forSongId songId: String,
+        serverId: UUID,
+        sourceLanguage: String,
+        targetLanguage: String,
+        expectedLineCount: Int
+    ) async -> CachedLyricsLayersPayload? {
         let key = CachedTranslatedLyrics.makeKey(
             songId: songId,
             serverId: serverId,
@@ -180,12 +198,21 @@ actor LyricsService {
             return entry.linesPayload
         }
         guard let payload else { return nil }
-        guard let lines = try? JSONDecoder().decode([String].self, from: payload),
-              lines.count == expectedLineCount else {
-            return nil
+        if let layers = try? JSONDecoder().decode(CachedLyricsLayersPayload.self, from: payload),
+           layers.translations.count == expectedLineCount,
+           layers.romanized.count == expectedLineCount {
+            Logger.lyrics.debug("Translated lyrics layers cache hit — key=\(key, privacy: .public)")
+            return layers
         }
-        Logger.lyrics.debug("Translated lyrics cache hit — key=\(key, privacy: .public)")
-        return lines
+        if let lines = try? JSONDecoder().decode([String].self, from: payload),
+           lines.count == expectedLineCount {
+            Logger.lyrics.debug("Translated lyrics cache hit (legacy) — key=\(key, privacy: .public)")
+            return CachedLyricsLayersPayload(
+                translations: lines,
+                romanized: Array(repeating: "", count: lines.count)
+            )
+        }
+        return nil
     }
 
     /// Persists translated lyric lines in SwiftData so future playbacks work offline instantly.
@@ -196,7 +223,28 @@ actor LyricsService {
         sourceLanguage: String,
         targetLanguage: String
     ) async {
-        guard let data = try? JSONEncoder().encode(lines) else { return }
+        await persistTranslationLayers(
+            CachedLyricsLayersPayload(
+                translations: lines,
+                romanized: Array(repeating: "", count: lines.count)
+            ),
+            forSongId: songId,
+            serverId: serverId,
+            sourceLanguage: sourceLanguage,
+            targetLanguage: targetLanguage
+        )
+    }
+
+    /// Persists both translated and romanized layers in SwiftData for instant offline toggling.
+    func persistTranslationLayers(
+        _ layers: CachedLyricsLayersPayload,
+        forSongId songId: String,
+        serverId: UUID,
+        sourceLanguage: String,
+        targetLanguage: String
+    ) async {
+        guard layers.translations.count == layers.romanized.count,
+              let data = try? JSONEncoder().encode(layers) else { return }
         let key = CachedTranslatedLyrics.makeKey(
             songId: songId,
             serverId: serverId,
@@ -217,13 +265,13 @@ actor LyricsService {
                     serverId: serverId,
                     sourceLanguage: sourceLanguage,
                     targetLanguage: targetLanguage,
-                    sourceLineCount: lines.count,
+                    sourceLineCount: layers.translations.count,
                     linesPayload: data
                 )
             )
             try? context.save()
         }
-        Logger.lyrics.debug("Persisted translated lyrics — key=\(key, privacy: .public)")
+        Logger.lyrics.debug("Persisted translated lyrics layers — key=\(key, privacy: .public)")
     }
 
     nonisolated static func baseLanguageCode(_ raw: String?) -> String {

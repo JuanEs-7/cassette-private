@@ -45,6 +45,7 @@ final class AppContainer {
     /// server's own tags when not.
     let moodPlaylistService: MoodPlaylistService
     let lyricsService: LyricsService
+    let lyricBridgeService: LyricBridgeService
     let widgetSyncService: WidgetSyncService
     let recommendationService: RecommendationService
     let listenBrainzService: ListenBrainzService
@@ -72,6 +73,7 @@ final class AppContainer {
         let server = ServerService(state: serverState, keychain: keychain, modelContainer: modelContainer, audioStreamCache: cache)
         serverService = server
         lyricsService = LyricsService(serverService: server, modelContainer: modelContainer)
+        lyricBridgeService = LyricBridgeService(keychain: keychain)
         wrappedPlaylistService = WrappedPlaylistService(serverService: server, statsService: stats)
         radioService = RadioService(serverService: server)
         shareService = ShareService(serverService: server)

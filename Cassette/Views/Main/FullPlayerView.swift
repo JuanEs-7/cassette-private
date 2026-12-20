@@ -96,7 +96,12 @@ struct FullPlayerView: View {
                         serverId: serverId,
                         lyricsService: lyricsService,
                         playerService: playerService,
-                        playerState: playerState
+                        playerState: playerState,
+                        songArtist: track.artist,
+                        songTitle: track.title,
+                        songAlbum: track.albumName,
+                        songDurationSec: track.duration > 0 ? Int(track.duration.rounded()) : nil,
+                        lyricBridgeService: container?.lyricBridgeService
                     )
                     lyricsViewModel = newVM
                     await newVM.load()

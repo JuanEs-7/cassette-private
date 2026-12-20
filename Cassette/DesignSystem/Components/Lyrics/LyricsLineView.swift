@@ -6,10 +6,11 @@
 import SwiftUI
 
 /// Single lyric line with Apple Music-style tiered blur, opacity, scale,
-/// and optional bilingual translation subtitle directly beneath the original text.
+/// optional phonetic romanization above, and optional bilingual translation below.
 /// Distance from `currentIndex` drives how much each visual effect is applied.
 struct LyricsLineView: View {
     let value: String
+    let romanizedValue: String?
     let translatedValue: String?
     let index: Int
     let currentIndex: Int?
@@ -19,6 +20,7 @@ struct LyricsLineView: View {
 
     init(
         value: String,
+        romanizedValue: String? = nil,
         translatedValue: String? = nil,
         index: Int,
         currentIndex: Int?,
@@ -27,6 +29,7 @@ struct LyricsLineView: View {
         onTap: @escaping () -> Void
     ) {
         self.value = value
+        self.romanizedValue = romanizedValue
         self.translatedValue = translatedValue
         self.index = index
         self.currentIndex = currentIndex
@@ -65,6 +68,10 @@ struct LyricsLineView: View {
         return distance == 0 ? 1.05 : 1.0
     }
 
+    private var romanizedFont: Font {
+        .system(.callout, design: .rounded, weight: .medium)
+    }
+
     private var lineFont: Font {
         .system(.title, design: .rounded, weight: .bold)
     }
@@ -75,6 +82,15 @@ struct LyricsLineView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: CassetteSpacing.xs) {
+            if let romanizedValue, !romanizedValue.isEmpty {
+                Text(romanizedValue)
+                    .font(romanizedFont)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(.white.opacity(opacity * 0.62))
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
             Text(value)
                 .font(lineFont)
                 .multilineTextAlignment(.leading)
@@ -86,13 +102,14 @@ struct LyricsLineView: View {
                     .font(translationFont)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .foregroundStyle(.white.opacity(opacity * 0.72))
+                    .foregroundStyle(.white.opacity(opacity * 0.78))
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .blur(radius: blurRadius)
         .scaleEffect(scale, anchor: .leading)
         .animation(.easeInOut(duration: 0.25), value: currentIndex)
+        .animation(.easeInOut(duration: 0.2), value: romanizedValue)
         .animation(.easeInOut(duration: 0.2), value: translatedValue)
         .contentShape(Rectangle())
         .onTapGesture {

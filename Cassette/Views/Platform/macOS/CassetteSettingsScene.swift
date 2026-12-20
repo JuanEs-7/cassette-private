@@ -178,6 +178,7 @@ private struct CacheSettingsTab: View {
 
 private struct IntegrationsSettingsTab: View {
     @State private var showListenBrainz = false
+    @State private var showLyricBridge = false
     @State private var showProviders = false
 
     var body: some View {
@@ -187,6 +188,23 @@ private struct IntegrationsSettingsTab: View {
                     HStack {
                         Label("ListenBrainz", systemImage: "link.circle")
                             .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button { showLyricBridge = true } label: {
+                    HStack {
+                        Label {
+                            Text(verbatim: "LyricBridge")
+                        } icon: {
+                            Image(systemName: "translate")
+                        }
+                        .foregroundStyle(.primary)
                         Spacer()
                         Image(systemName: "chevron.right")
                             .font(.caption)
@@ -215,6 +233,10 @@ private struct IntegrationsSettingsTab: View {
         .sheet(isPresented: $showListenBrainz) {
             ListenBrainzSettingsView()
                 .frame(minWidth: 400, minHeight: 300)
+        }
+        .sheet(isPresented: $showLyricBridge) {
+            LyricBridgeSettingsView()
+                .frame(minWidth: 420, minHeight: 340)
         }
         .sheet(isPresented: $showProviders) {
             ExternalProvidersSettingsView()

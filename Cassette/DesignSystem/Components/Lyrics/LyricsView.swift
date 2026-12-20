@@ -75,6 +75,7 @@ struct LyricsView: View {
                     ForEach(Array(structured.line.enumerated()), id: \.offset) { index, line in
                         LyricsLineView(
                             value: line.value,
+                            romanizedValue: romanizedLine(at: index),
                             translatedValue: translatedLine(at: index),
                             index: index,
                             currentIndex: viewModel.currentLineIndex,
@@ -141,7 +142,35 @@ struct LyricsView: View {
             translationStatusBadge
 
             HStack(spacing: CassetteSpacing.m) {
-                #if canImport(Translation)
+                if viewModel.hasRomanizedLines {
+                    Button {
+                        viewModel.toggleRomanization()
+                    } label: {
+                        Image(systemName: "character.book.closed")
+                            .font(.title3)
+                            .foregroundStyle(
+                                viewModel.isRomanizationEnabled
+                                    ? Color.white
+                                    : Color.white.opacity(0.65)
+                            )
+                            .padding(.horizontal, CassetteSpacing.s)
+                            .padding(.vertical, CassetteSpacing.xs)
+                            .background(
+                                Capsule().fill(
+                                    viewModel.isRomanizationEnabled
+                                        ? Color.white.opacity(0.22)
+                                        : Color.clear
+                                )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        viewModel.isRomanizationEnabled
+                            ? String(localized: "Hide romanization")
+                            : String(localized: "Show romanization")
+                    )
+                }
+
                 Button {
                     viewModel.toggleTranslation()
                 } label: {
@@ -172,12 +201,34 @@ struct LyricsView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .contextMenu {
+                    if viewModel.isLyricBridgeConfigured {
+                        Button {
+                            viewModel.retranslateWithLyricBridge()
+                        } label: {
+                            Label("Retranslate with LyricBridge", systemImage: "arrow.clockwise")
+                        }
+                    }
+                }
                 .accessibilityLabel(
                     viewModel.isTranslationEnabled
                         ? String(localized: "Hide translation")
                         : String(localized: "Translate lyrics")
                 )
-                #endif
+
+                if viewModel.isUsingLyricBridge,
+                   viewModel.isTranslationEnabled,
+                   viewModel.translationState != .translating {
+                    Button {
+                        viewModel.retranslateWithLyricBridge()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.callout)
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(String(localized: "Retranslate with LyricBridge"))
+                }
 
                 Button {
                     viewModel.autoScrollEnabled.toggle()
@@ -265,6 +316,14 @@ struct LyricsView: View {
 
     private func translatedLine(at index: Int) -> String? {
         guard let lines = viewModel.translatedLines, index < lines.count else {
+            return nil
+        }
+        let value = lines[index]
+        return value.isEmpty ? nil : value
+    }
+
+    private func romanizedLine(at index: Int) -> String? {
+        guard let lines = viewModel.romanizedLines, index < lines.count else {
             return nil
         }
         let value = lines[index]
