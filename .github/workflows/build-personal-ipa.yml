@@ -43,6 +43,9 @@ jobs:
       - name: Archive unsigned iOS app
         run: |
           set -o pipefail
+          BASE_VER=$(grep -m1 'MARKETING_VERSION =' Cassette.xcodeproj/project.pbxproj | sed -E 's/.*= *([0-9]+\.[0-9]+).*/\1/')
+          APP_VERSION="${BASE_VER:-1.12}.${{ github.run_number }}"
+          echo "Building Cassette version $APP_VERSION (build ${{ github.run_number }})..."
           xcodebuild \
             -project Cassette.xcodeproj \
             -scheme Cassette \
@@ -50,6 +53,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -clonedSourcePackagesDirPath .spm \
             -archivePath "$RUNNER_TEMP/Cassette-iOS.xcarchive" \
+            MARKETING_VERSION="$APP_VERSION" \
             CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
@@ -198,6 +202,11 @@ jobs:
                       "iconURL": icon_url,
                       "tintColor": "#7C3AED",
                       "category": "entertainment",
+                      "version": version,
+                      "versionDate": build_date,
+                      "versionDescription": f"Build #{build_num}: {commit_msg}",
+                      "downloadURL": download_url,
+                      "size": ipa_size,
                       "versions": versions,
                       "appPermissions": {
                           "entitlements": [],
