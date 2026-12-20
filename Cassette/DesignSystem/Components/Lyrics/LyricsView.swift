@@ -91,11 +91,22 @@ struct LyricsView: View {
             }
             .scrollIndicators(.hidden)
             .onChange(of: viewModel.currentLineIndex) { _, newIndex in
-                guard viewModel.autoScrollEnabled,
-                      !viewModel.isUserScrolling,
-                      let newIndex else { return }
-                withAnimation(.easeInOut(duration: 0.3)) {
-                    proxy.scrollTo(newIndex, anchor: .center)
+                scrollToActiveLine(newIndex, using: proxy, animated: true)
+            }
+            .onChange(of: viewModel.isTranslationEnabled) { _, _ in
+                recenterAfterLayoutChange(using: proxy)
+            }
+            .onChange(of: viewModel.isRomanizationEnabled) { _, _ in
+                recenterAfterLayoutChange(using: proxy)
+            }
+            .onChange(of: viewModel.translationState) { _, newState in
+                if case .translated = newState {
+                    recenterAfterLayoutChange(using: proxy)
+                }
+            }
+            .onChange(of: viewModel.autoScrollEnabled) { _, isEnabled in
+                if isEnabled {
+                    recenterAfterLayoutChange(using: proxy)
                 }
             }
             .onScrollPhaseChange { _, newPhase in
@@ -141,27 +152,35 @@ struct LyricsView: View {
 
             translationStatusBadge
 
-            HStack(spacing: CassetteSpacing.m) {
+            HStack(spacing: CassetteSpacing.s) {
                 if viewModel.hasRomanizedLines {
                     Button {
                         viewModel.toggleRomanization()
                     } label: {
                         Image(systemName: "character.book.closed")
-                            .font(.title3)
+                            .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(
                                 viewModel.isRomanizationEnabled
                                     ? Color.white
-                                    : Color.white.opacity(0.65)
+                                    : Color.white.opacity(0.75)
                             )
-                            .padding(.horizontal, CassetteSpacing.s)
-                            .padding(.vertical, CassetteSpacing.xs)
+                            .frame(minWidth: 42, minHeight: 40)
                             .background(
                                 Capsule().fill(
                                     viewModel.isRomanizationEnabled
-                                        ? Color.white.opacity(0.22)
-                                        : Color.clear
+                                        ? Color.black.opacity(0.45)
+                                        : Color.black.opacity(0.24)
                                 )
                             )
+                            .overlay(
+                                Capsule().stroke(
+                                    viewModel.isRomanizationEnabled
+                                        ? Color.white.opacity(0.45)
+                                        : Color.white.opacity(0.2),
+                                    lineWidth: 0.75
+                                )
+                            )
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(
@@ -182,23 +201,31 @@ struct LyricsView: View {
                                 .frame(width: 22, height: 22)
                         } else {
                             Image(systemName: "translate")
-                                .font(.title3)
+                                .font(.system(size: 19, weight: .semibold))
                                 .foregroundStyle(
                                     viewModel.isTranslationEnabled
                                         ? Color.white
-                                        : Color.white.opacity(0.75)
+                                        : Color.white.opacity(0.78)
                                 )
                         }
                     }
-                    .padding(.horizontal, CassetteSpacing.s)
-                    .padding(.vertical, CassetteSpacing.xs)
+                    .frame(minWidth: 44, minHeight: 40)
                     .background(
                         Capsule().fill(
                             viewModel.isTranslationEnabled
-                                ? Color.white.opacity(0.22)
-                                : Color.clear
+                                ? Color.black.opacity(0.45)
+                                : Color.black.opacity(0.24)
                         )
                     )
+                    .overlay(
+                        Capsule().stroke(
+                            viewModel.isTranslationEnabled
+                                ? Color.white.opacity(0.45)
+                                : Color.white.opacity(0.2),
+                            lineWidth: 0.75
+                        )
+                    )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
@@ -223,8 +250,12 @@ struct LyricsView: View {
                         viewModel.retranslateWithLyricBridge()
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.callout)
-                            .foregroundStyle(.white.opacity(0.75))
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(minWidth: 40, minHeight: 40)
+                            .background(Capsule().fill(Color.black.opacity(0.28)))
+                            .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.75))
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(String(localized: "Retranslate with LyricBridge"))
@@ -236,14 +267,39 @@ struct LyricsView: View {
                     Image(systemName: viewModel.autoScrollEnabled
                         ? "arrow.up.arrow.down.circle.fill"
                         : "arrow.up.arrow.down.circle")
-                        .font(.title3)
-                        .foregroundStyle(.white.opacity(0.8))
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(
+                            viewModel.autoScrollEnabled
+                                ? Color.white
+                                : Color.white.opacity(0.75)
+                        )
+                        .frame(minWidth: 40, minHeight: 40)
+                        .background(
+                            Capsule().fill(
+                                viewModel.autoScrollEnabled
+                                    ? Color.black.opacity(0.45)
+                                    : Color.black.opacity(0.24)
+                            )
+                        )
+                        .overlay(
+                            Capsule().stroke(
+                                viewModel.autoScrollEnabled
+                                    ? Color.white.opacity(0.45)
+                                    : Color.white.opacity(0.2),
+                                lineWidth: 0.75
+                            )
+                        )
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, CassetteSpacing.xxxl)
-        .padding(.vertical, CassetteSpacing.m)
+        .padding(.horizontal, CassetteSpacing.xl)
+        .padding(.vertical, CassetteSpacing.s)
+        // Absorb stray taps anywhere inside the top control bar so a slightly missed button
+        // tap never falls through to a scrolled lyric line underneath and seeks the track.
+        .contentShape(Rectangle())
+        .onTapGesture {}
     }
 
     @ViewBuilder
@@ -313,6 +369,34 @@ struct LyricsView: View {
     }
 
     // MARK: - Helpers
+
+    private func scrollToActiveLine(
+        _ index: Int?,
+        using proxy: ScrollViewProxy,
+        animated: Bool
+    ) {
+        guard viewModel.autoScrollEnabled,
+              !viewModel.isUserScrolling,
+              let index else { return }
+        if animated {
+            withAnimation(.easeInOut(duration: 0.3)) {
+                proxy.scrollTo(index, anchor: .center)
+            }
+        } else {
+            proxy.scrollTo(index, anchor: .center)
+        }
+    }
+
+    private func recenterAfterLayoutChange(using proxy: ScrollViewProxy) {
+        guard viewModel.autoScrollEnabled,
+              let index = viewModel.currentLineIndex else { return }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(60))
+            withAnimation(.easeInOut(duration: 0.25)) {
+                proxy.scrollTo(index, anchor: .center)
+            }
+        }
+    }
 
     private func translatedLine(at index: Int) -> String? {
         guard let lines = viewModel.translatedLines, index < lines.count else {

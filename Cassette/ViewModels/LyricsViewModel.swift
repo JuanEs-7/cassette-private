@@ -175,6 +175,13 @@ final class LyricsViewModel {
         guard case .loaded(let structured) = state, structured.synced else { return }
         guard lineIndex < structured.line.count else { return }
         guard let startMs = structured.line[lineIndex].start else { return }
+        // Cancel any lingering manual-scroll pause and snap immediately to the tapped line
+        // so the lyrics never lag behind or look desynced (including while paused).
+        resumeTask?.cancel()
+        resumeTask = nil
+        isUserScrolling = false
+        currentLineIndex = lineIndex
+
         let targetSeconds = TimeInterval(startMs + structured.offset) / 1000.0
         Task { [weak self] in
             await self?.playerService.seek(to: targetSeconds)
@@ -654,6 +661,9 @@ final class LyricsViewModel {
             availableRomanizedLines = aligned.romanized
             detectedSourceLanguageCode = response.sourceLang.map { LyricsService.baseLanguageCode($0) }
             state = .loaded(structured)
+            if playerState.position > 0 {
+                update(elapsedMs: Int(playerState.position * 1000))
+            }
 
             let targetBase = LyricsService.baseLanguageCode(
                 lbConfig.resolvedTargetLanguage(deviceLanguage: targetLanguageIdentifier)
@@ -698,6 +708,9 @@ final class LyricsViewModel {
         availableRomanizedLines = nil
         detectedSourceLanguageCode = nil
         state = best.map { .loaded($0) } ?? .empty
+        if playerState.position > 0 {
+            update(elapsedMs: Int(playerState.position * 1000))
+        }
         reconcileTracking()
         if (isTranslationEnabled || (isRomanizationEnabled && isLyricBridgeConfigured)),
            case .loaded = state {
