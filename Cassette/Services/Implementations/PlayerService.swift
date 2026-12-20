@@ -243,7 +243,7 @@ actor PlayerService: PlayerServiceProtocol {
                 await resume()
                 return
             }
-            if audioPlayer.state == .playing || audioPlayer.state == .buffering {
+            if audioPlayer.state == .playing {
                 await MainActor.run {
                     if state.queue.map(\.id) != tracks.map(\.id) || state.currentIndex != startIndex {
                         state.queue = tracks
