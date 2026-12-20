@@ -104,6 +104,15 @@ struct SettingsView: View {
                 }
             }
             NavigationLink {
+                JamBridgeSettingsView()
+            } label: {
+                Label {
+                    Text(verbatim: "JamBridge")
+                } icon: {
+                    SettingsIcon(systemImage: "person.2.wave.2.fill", color: .indigo)
+                }
+            }
+            NavigationLink {
                 ExternalProvidersSettingsView()
             } label: {
                 Label {

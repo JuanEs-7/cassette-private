@@ -11,7 +11,8 @@ import SwiftSonic
 
 // MARK: - Test Doubles
 
-private actor InMemoryKeychain: KeychainServiceProtocol {
+@MainActor
+private final class InMemoryKeychain: KeychainServiceProtocol {
     private var storage: [String: Data] = [:]
 
     func store<T: Codable & Sendable>(_ value: T, forKey key: String) async throws {

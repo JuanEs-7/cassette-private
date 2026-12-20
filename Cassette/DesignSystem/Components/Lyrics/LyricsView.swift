@@ -243,24 +243,6 @@ struct LyricsView: View {
                         : String(localized: "Translate lyrics")
                 )
 
-                if viewModel.isUsingLyricBridge,
-                   viewModel.isTranslationEnabled,
-                   viewModel.translationState != .translating {
-                    Button {
-                        viewModel.retranslateWithLyricBridge()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(minWidth: 40, minHeight: 40)
-                            .background(Capsule().fill(Color.black.opacity(0.28)))
-                            .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.75))
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(String(localized: "Retranslate with LyricBridge"))
-                }
-
                 Button {
                     viewModel.autoScrollEnabled.toggle()
                 } label: {

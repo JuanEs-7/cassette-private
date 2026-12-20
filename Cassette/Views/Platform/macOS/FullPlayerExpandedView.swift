@@ -643,6 +643,20 @@ struct FullPlayerExpandedView: View {
                 .disabled(noTrack || isLiveStream)
 
                 Button {
+                    container?.jamSessionManager.isSheetPresented = true
+                } label: {
+                    let isJamActive = container?.jamSessionManager.isActive == true
+                    Image(systemName: isJamActive ? "person.2.wave.2.fill" : "person.2.wave.2")
+                        .foregroundStyle(isJamActive ? playerAccent : .white)
+                        .padding(6)
+                        .background(isJamActive ? CassetteColors.accentBackground : .clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .disabled(isLiveStream)
+                .accessibilityLabel("Jam")
+
+                Button {
                     withAnimation(.smooth(duration: 0.3)) { selectedPanel = .queue }
                 } label: {
                     Image(systemName: "list.bullet.indent")

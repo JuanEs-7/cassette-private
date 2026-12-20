@@ -105,18 +105,30 @@ struct CassetteApp: App {
                         .environment(container.artworkImageCache)
                         .modelContainer(container.modelContainer)
                         .environment(container.toastService)
+                        .sheet(
+                            isPresented: Binding(
+                                get: { container.jamSessionManager.isSheetPresented },
+                                set: { container.jamSessionManager.isSheetPresented = $0 }
+                            )
+                        ) {
+                            JamSessionSheet()
+                                .environment(\.appContainer, container)
+                                .environment(container.artworkImageCache)
+                                .environment(container.toastService)
+                        }
                 } else {
                     ProgressView()
                 }
             }
             .tint(CassetteColors.accent)
-            #if os(iOS)
-            // Hidden switches for the opt-in audio-session log (cassette://diagnostics/audio-session/…).
-            // Any other URL is left alone, exactly as before this handler existed.
             .onOpenURL { url in
+                if container?.jamSessionManager.handleDeepLink(url) == true {
+                    return
+                }
+                #if os(iOS)
                 AudioSessionDiagnosticsLinkHandler.handle(url)
+                #endif
             }
-            #endif
             .onAppear {
                 #if os(macOS)
                 NSApplication.shared.windows
@@ -157,6 +169,7 @@ struct CassetteApp: App {
             // actor, next to the mutation it guards.
             if newPhase == .active, let c = container {
                 Task { _ = await c.playerService.restoreFromOtherDevice() }
+                Task { await c.jamSessionManager.onAppBecameActive() }
             }
             #if os(iOS)
             AudioSessionLog.log("[APP] scenePhase \(oldPhase) → \(newPhase)")

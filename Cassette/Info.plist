@@ -18,6 +18,7 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>cassette</string>
+				<string>jambridge</string>
 			</array>
 		</dict>
 	</array>

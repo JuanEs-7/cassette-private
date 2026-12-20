@@ -34,6 +34,7 @@ actor PlayerService: PlayerServiceProtocol {
     private var nowPlayingService: (any NowPlayingServiceProtocol)?
     private var widgetSyncService: WidgetSyncService?
     private var replayGainService: ReplayGainService?
+    private weak var jamSessionManager: JamBridgeSessionManager?
     private let toastService: ToastService
     private let statsService: StatsService
     private let listenBrainzService: ListenBrainzService
@@ -225,9 +226,16 @@ actor PlayerService: PlayerServiceProtocol {
         await service.attach(to: audioPlayer)
     }
 
+    func setJamSessionManager(_ manager: JamBridgeSessionManager) {
+        jamSessionManager = manager
+    }
+
     // MARK: - Play
 
     func play(tracks: [DisplayableSong], startIndex: Int) async throws {
+        if let jam = jamSessionManager, await jam.handleLocalPlay(tracks: tracks, startIndex: startIndex) {
+            return
+        }
         try await play(tracks: tracks, startIndex: startIndex, markShuffled: false)
     }
 
@@ -1020,6 +1028,9 @@ actor PlayerService: PlayerServiceProtocol {
     // MARK: - Pause / Resume
 
     func pause() async {
+        if let jam = jamSessionManager, await jam.handleLocalPause() {
+            return
+        }
         logPlaybackCommand("pause")
         cancelFadeTasks()
         finalizePlaySegment()
@@ -1044,6 +1055,9 @@ actor PlayerService: PlayerServiceProtocol {
     }
 
     func resume() async {
+        if let jam = jamSessionManager, await jam.handleLocalResume() {
+            return
+        }
         logPlaybackCommand("resume")
         let restoredPosition = pendingRestoreInfo?.seekTime
         // User explicitly pressed play — cancel any pending restore auto-pause and lift eof guard.
@@ -1190,11 +1204,11 @@ actor PlayerService: PlayerServiceProtocol {
     // MARK: - Seek
 
     func seek(to position: TimeInterval) async {
-        // Reject malformed targets (NaN/inf). A scrubber drag against a zero-width track produces NaN, which
-        // would trap in the AudioStreaming engine's Int64(time / duration). The single chokepoint for every
-        // seek caller (UI, lyrics, lock screen). A malformed seek is a silent no-op — NOT a jump to zero.
         guard position.isFinite else {
             Logger.player.warning("seek ignored — non-finite target")
+            return
+        }
+        if let jam = jamSessionManager, await jam.handleLocalSeek(to: position) {
             return
         }
         guard await MainActor.run(body: { !state.isLiveStream }) else {
@@ -1219,6 +1233,9 @@ actor PlayerService: PlayerServiceProtocol {
     // MARK: - Skip
 
     func skipToNext() async throws {
+        if let jam = jamSessionManager, await jam.handleLocalSkipToNext() {
+            return
+        }
         guard await MainActor.run(body: { !state.isLiveStream }) else {
             Logger.player.debug("skipToNext ignored — live stream mode")
             return
@@ -1242,6 +1259,9 @@ actor PlayerService: PlayerServiceProtocol {
     }
 
     func skipToPrevious() async throws {
+        if let jam = jamSessionManager, await jam.handleLocalSkipToPrevious() {
+            return
+        }
         guard await MainActor.run(body: { !state.isLiveStream }) else {
             Logger.player.debug("skipToPrevious ignored — live stream mode")
             return
@@ -1325,6 +1345,9 @@ actor PlayerService: PlayerServiceProtocol {
     }
 
     func playNext(_ songs: [DisplayableSong]) async {
+        if let jam = jamSessionManager, await jam.handleLocalAddToQueue(songs, playNext: true) {
+            return
+        }
         guard await MainActor.run(body: { !state.isLiveStream }) else {
             Logger.player.debug("playNext ignored — live stream mode")
             return
@@ -1357,6 +1380,9 @@ actor PlayerService: PlayerServiceProtocol {
     }
 
     func addToQueue(_ songs: [DisplayableSong]) async {
+        if let jam = jamSessionManager, await jam.handleLocalAddToQueue(songs, playNext: false) {
+            return
+        }
         await appendToQueue(songs)
         // appendToQueue is also the silent leaf for background auto-extend, so the confirmation
         // lives here on the user-facing path. Re-check live stream: appendToQueue no-ops on radio.
@@ -1379,6 +1405,9 @@ actor PlayerService: PlayerServiceProtocol {
     }
 
     func removeFromQueue(at index: Int) async {
+        if let jam = jamSessionManager, await jam.handleLocalRemoveFromQueue(at: index) {
+            return
+        }
         guard await MainActor.run(body: { !state.isLiveStream }) else {
             Logger.player.debug("removeFromQueue ignored — live stream mode")
             return
@@ -1402,6 +1431,9 @@ actor PlayerService: PlayerServiceProtocol {
     }
 
     func moveInQueue(fromIndex: Int, toIndex: Int) async {
+        if let jam = jamSessionManager, await jam.handleLocalMoveInQueue(fromIndex: fromIndex, toIndex: toIndex) {
+            return
+        }
         guard await MainActor.run(body: { !state.isLiveStream }) else {
             Logger.player.debug("moveInQueue ignored — live stream mode")
             return
@@ -2131,6 +2163,9 @@ actor PlayerService: PlayerServiceProtocol {
         }
         isHandlingEndOfTrack = true
         defer { isHandlingEndOfTrack = false }
+        if let jam = jamSessionManager, await jam.handleLocalEndOfTrack() {
+            return
+        }
         let repeatMode = await MainActor.run { state.repeatMode }
         if repeatMode == .one {
             // Record this completed listen, then restart the same track.

@@ -44,6 +44,7 @@ struct FullPlayerView: View {
 
     @State private var vm = FullPlayerViewModel()
     @State private var showLyrics = false
+    @State private var showJamSheet = false
     @State private var surface: PlayerSurface = .player
     @State private var lyricsViewModel: LyricsViewModel?
     @Namespace private var morphNS
@@ -369,13 +370,18 @@ struct FullPlayerView: View {
 
             BottomToolbar(
                 showLyrics: $showLyrics,
+                showJamSheet: $showJamSheet,
                 surface: $surface,
                 isLiveStream: playerState.isLiveStream,
                 secondaryContentColor: vm.secondaryContentColor,
                 accentColor: CassetteColors.accentForeground(on: vm.dominantColor),
-                playerState: playerState
+                playerState: playerState,
+                jamManager: container?.jamSessionManager
             )
             .padding(.top, CassetteSpacing.s)
+            .sheet(isPresented: $showJamSheet) {
+                JamSessionSheet()
+            }
             // Fixed bottom margin (NOT a Spacer): a greedy Spacer here would compete with the inner VStack's
             // maxHeight .infinity and split the slack, leaving a void below the toolbar in every state.
             .padding(.bottom, CassetteSpacing.l)
@@ -798,13 +804,18 @@ struct FullPlayerView: View {
 
             BottomToolbar(
                 showLyrics: $showLyrics,
+                showJamSheet: $showJamSheet,
                 surface: $surface,
                 isLiveStream: playerState.isLiveStream,
                 secondaryContentColor: vm.secondaryContentColor,
                 accentColor: CassetteColors.accentForeground(on: vm.dominantColor),
-                playerState: playerState
+                playerState: playerState,
+                jamManager: container?.jamSessionManager
             )
             .padding(.top, CassetteSpacing.s)
+            .sheet(isPresented: $showJamSheet) {
+                JamSessionSheet()
+            }
         }
     }
 
@@ -1309,14 +1320,19 @@ private struct PlaybackControlsView: View {
 
 private struct BottomToolbar: View {
     @Binding var showLyrics: Bool
+    @Binding var showJamSheet: Bool
     @Binding var surface: PlayerSurface
     let isLiveStream: Bool
     let secondaryContentColor: Color
     let accentColor: Color
     let playerState: PlayerState
+    let jamManager: JamBridgeSessionManager?
 
     var body: some View {
-        HStack(spacing: CassetteSpacing.xxxxl) {
+        let isJamActive = jamManager?.isActive == true
+        let jamCount = jamManager?.room?.participants.count ?? 0
+
+        HStack(spacing: CassetteSpacing.xxl) {
             if !isLiveStream {
                 Button {
                     if surface == .queue { surface = .player }
@@ -1329,6 +1345,28 @@ private struct BottomToolbar: View {
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Lyrics")
+
+                Button {
+                    showJamSheet = true
+                } label: {
+                    Image(systemName: isJamActive ? "person.2.wave.2.fill" : "person.2.wave.2")
+                        .font(.title3)
+                        .foregroundStyle(isJamActive ? accentColor : secondaryContentColor)
+                        .overlay(alignment: .topTrailing) {
+                            if isJamActive && jamCount > 0 {
+                                Text(verbatim: "\(jamCount)")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.green, in: Capsule())
+                                    .offset(x: 8, y: -6)
+                            }
+                        }
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Jam")
             }
 
             AirPlayRouteButton(tintColor: secondaryContentColor)

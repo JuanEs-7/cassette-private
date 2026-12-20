@@ -179,6 +179,7 @@ private struct CacheSettingsTab: View {
 private struct IntegrationsSettingsTab: View {
     @State private var showListenBrainz = false
     @State private var showLyricBridge = false
+    @State private var showJamBridge = false
     @State private var showProviders = false
 
     var body: some View {
@@ -214,6 +215,23 @@ private struct IntegrationsSettingsTab: View {
                 }
                 .buttonStyle(.plain)
 
+                Button { showJamBridge = true } label: {
+                    HStack {
+                        Label {
+                            Text(verbatim: "JamBridge")
+                        } icon: {
+                            Image(systemName: "person.2.wave.2.fill")
+                        }
+                        .foregroundStyle(.primary)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
                 Button { showProviders = true } label: {
                     HStack {
                         Label("Open Releases In", systemImage: "arrow.up.right.square")
@@ -237,6 +255,10 @@ private struct IntegrationsSettingsTab: View {
         .sheet(isPresented: $showLyricBridge) {
             LyricBridgeSettingsView()
                 .frame(minWidth: 420, minHeight: 340)
+        }
+        .sheet(isPresented: $showJamBridge) {
+            JamBridgeSettingsView()
+                .frame(minWidth: 420, minHeight: 360)
         }
         .sheet(isPresented: $showProviders) {
             ExternalProvidersSettingsView()
