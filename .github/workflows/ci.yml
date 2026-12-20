@@ -7,9 +7,6 @@ name: CI
 # release.yml, which runs on tags.
 
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch: {}
 
 # A new push to a pull request supersedes the run in flight. Pushes to `main` never
