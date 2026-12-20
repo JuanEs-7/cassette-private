@@ -12,7 +12,7 @@ on:
         default: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-ipa:
@@ -63,6 +63,7 @@ jobs:
         run: .github/scripts/verify-i18n.py "$RUNNER_TEMP/Cassette-iOS.xcarchive/Products/Applications/Cassette.app"
 
       - name: Package unsigned IPA for SideStore / AltStore
+        id: package
         env:
           STRIP_WIDGETS: ${{ inputs.strip_widgets || false }}
         run: |
@@ -76,10 +77,23 @@ jobs:
             rm -rf "$RUNNER_TEMP/Payload/Cassette.app/PlugIns"
           fi
 
+          INFO_PLIST="$RUNNER_TEMP/Payload/Cassette.app/Info.plist"
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$INFO_PLIST")
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$INFO_PLIST")
+          BUILD_NUM=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$INFO_PLIST")
+          MIN_OS=$(/usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$INFO_PLIST" 2>/dev/null || echo "18.0")
+
           cd "$RUNNER_TEMP"
           zip -qry "$OUT_DIR/Cassette-Personal.ipa" Payload
           rm -rf Payload
+          IPA_SIZE=$(stat -f%z "$OUT_DIR/Cassette-Personal.ipa")
           ls -lh "$OUT_DIR/Cassette-Personal.ipa"
+
+          echo "bundle_id=$BUNDLE_ID" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_num=$BUILD_NUM" >> "$GITHUB_OUTPUT"
+          echo "min_os=$MIN_OS" >> "$GITHUB_OUTPUT"
+          echo "ipa_size=$IPA_SIZE" >> "$GITHUB_OUTPUT"
 
       - name: Upload Cassette-Personal.ipa artifact
         uses: actions/upload-artifact@v4
@@ -87,3 +101,121 @@ jobs:
           name: Cassette-Personal-IPA
           path: ${{ runner.temp }}/ipa-out/Cassette-Personal.ipa
           retention-days: 30
+
+      - name: Publish GitHub Release for SideStore
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${{ steps.package.outputs.build_num }}"
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          gh release delete "$TAG" --yes 2>/dev/null || true
+          gh release create "$TAG" \
+            "${{ runner.temp }}/ipa-out/Cassette-Personal.ipa" \
+            --title "Cassette ${{ steps.package.outputs.version }} (Build ${{ steps.package.outputs.build_num }})" \
+            --notes "$COMMIT_MSG" \
+            --prerelease
+
+      - name: Update SideStore source JSON on sidestore-feed branch
+        env:
+          REPO: ${{ github.repository }}
+          BUNDLE_ID: ${{ steps.package.outputs.bundle_id }}
+          VERSION: ${{ steps.package.outputs.version }}
+          BUILD_NUM: ${{ steps.package.outputs.build_num }}
+          MIN_OS: ${{ steps.package.outputs.min_os }}
+          IPA_SIZE: ${{ steps.package.outputs.ipa_size }}
+        run: |
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          FEED_DIR="$RUNNER_TEMP/sidestore-feed"
+          rm -rf "$FEED_DIR"
+          mkdir -p "$FEED_DIR"
+
+          if git ls-remote --exit-code --heads origin sidestore-feed >/dev/null 2>&1; then
+            git clone --depth 1 --branch sidestore-feed "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${REPO}.git" "$FEED_DIR"
+          else
+            git init "$FEED_DIR"
+            git -C "$FEED_DIR" checkout --orphan sidestore-feed
+            git -C "$FEED_DIR" remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${REPO}.git"
+          fi
+
+          COMMIT_MSG="$COMMIT_MSG" BUILD_DATE="$BUILD_DATE" FEED_FILE="$FEED_DIR/sidestore-source.json" python3 - << 'PY'
+          import json, os
+          from pathlib import Path
+
+          repo = os.environ["REPO"]
+          bundle_id = os.environ["BUNDLE_ID"]
+          version = os.environ["VERSION"]
+          build_num = os.environ["BUILD_NUM"]
+          min_os = os.environ["MIN_OS"]
+          ipa_size = int(os.environ["IPA_SIZE"])
+          commit_msg = os.environ["COMMIT_MSG"]
+          build_date = os.environ["BUILD_DATE"]
+          feed_path = Path(os.environ["FEED_FILE"])
+
+          icon_url = f"https://raw.githubusercontent.com/{repo}/main/Cassette/Assets.xcassets/AppIcon.appiconset/cassette-icon-1024.png"
+          download_url = f"https://github.com/{repo}/releases/download/build-{build_num}/Cassette-Personal.ipa"
+
+          new_ver = {
+              "version": version,
+              "buildVersion": build_num,
+              "date": build_date,
+              "localizedDescription": f"Build #{build_num}: {commit_msg}",
+              "downloadURL": download_url,
+              "size": ipa_size,
+              "minOSVersion": min_os,
+          }
+
+          prev_versions = []
+          if feed_path.exists():
+              try:
+                  old = json.loads(feed_path.read_text(encoding="utf-8"))
+                  old_apps = old.get("apps") or []
+                  if old_apps and isinstance(old_apps[0].get("versions"), list):
+                      prev_versions = [
+                          v for v in old_apps[0]["versions"]
+                          if str(v.get("buildVersion")) != str(build_num)
+                      ]
+              except Exception:
+                  prev_versions = []
+
+          versions = [new_ver] + prev_versions[:9]
+
+          source = {
+              "name": "Cassette Personal",
+              "identifier": f"com.{repo.split('/')[0].lower()}.cassette.sidestore",
+              "subtitle": "Personal builds of Cassette with LyricBridge AI lyrics",
+              "description": "Automatic SideStore feed built by GitHub Actions.",
+              "iconURL": icon_url,
+              "website": f"https://github.com/{repo}",
+              "tintColor": "#7C3AED",
+              "apps": [
+                  {
+                      "name": "Cassette",
+                      "bundleIdentifier": bundle_id,
+                      "developerName": "Mathieu Dubart (Fork)",
+                      "subtitle": "Navidrome player with LyricBridge AI translation & romanization",
+                      "localizedDescription": "Cassette music client for Navidrome/OpenSubsonic servers with integrated LyricBridge contextual AI translation, phonetic romanization, and offline cache.",
+                      "iconURL": icon_url,
+                      "tintColor": "#7C3AED",
+                      "category": "entertainment",
+                      "versions": versions,
+                      "appPermissions": {
+                          "entitlements": [],
+                          "privacy": {
+                              "NSLocalNetworkUsageDescription": "Connect to local Navidrome and LyricBridge servers on your LAN."
+                          },
+                      },
+                  }
+              ],
+              "news": [],
+          }
+
+          feed_path.write_text(json.dumps(source, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+          print(f"Updated {feed_path} -> version={version} build={build_num} ({ipa_size} bytes)")
+          PY
+
+          git -C "$FEED_DIR" config user.name "github-actions[bot]"
+          git -C "$FEED_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$FEED_DIR" add sidestore-source.json
+          git -C "$FEED_DIR" commit -m "chore(sidestore): publish Cassette ${VERSION} (build ${BUILD_NUM})" || true
+          git -C "$FEED_DIR" push -f origin sidestore-feed
