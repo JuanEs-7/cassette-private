@@ -107,7 +107,6 @@ jobs:
           retention-days: 14
 
       - name: Publish IPA to private SideFeed server
-        if: ${{ secrets.SIDEFEED_URL != '' && secrets.SIDEFEED_UPLOAD_KEY != '' }}
         env:
           SIDEFEED_URL: ${{ secrets.SIDEFEED_URL }}
           SIDEFEED_UPLOAD_KEY: ${{ secrets.SIDEFEED_UPLOAD_KEY }}
@@ -116,6 +115,10 @@ jobs:
           BUILD_NUM: ${{ steps.package.outputs.build_num }}
           MIN_OS: ${{ steps.package.outputs.min_os }}
         run: |
+          if [ -z "$SIDEFEED_URL" ] || [ -z "$SIDEFEED_UPLOAD_KEY" ]; then
+            echo "SIDEFEED_URL or SIDEFEED_UPLOAD_KEY not set — skipping SideFeed upload."
+            exit 0
+          fi
           COMMIT_MSG=$(git log -1 --pretty=%s)
           ICON_FILE="Cassette/Assets.xcassets/AppIcon.appiconset/cassette-icon-1024.png"
           BASE_URL="${SIDEFEED_URL%/}"
