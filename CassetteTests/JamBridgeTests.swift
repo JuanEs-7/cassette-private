@@ -212,4 +212,23 @@ struct JamBridgeTests {
         #expect(manager.pendingInviteCode == "K7M-4P9")
         #expect(manager.isSheetPresented == true)
     }
+
+    @Test func v1_1_clockMinRTTAndFutureScheduledAnchor() {
+        let best = JamClockMath.pickBestOffsetMs([
+            JamClockSample(offsetMs: 820, rttMs: 220),
+            JamClockSample(offsetMs: 495, rttMs: 24),
+            JamClockSample(offsetMs: 600, rttMs: 95),
+        ])
+        #expect(best == 495)
+
+        let nowMs: Int64 = 1_700_000_000_000
+        let futureAnchor = JamPlaybackAnchorDTO(
+            isPlaying: true,
+            anchorPositionMs: 12_000,
+            anchorServerTimeMs: nowMs + 1_500,
+            playbackRate: 1.0
+        )
+        #expect(futureAnchor.scheduledDelayMs(clockOffsetMs: 0, nowLocalMs: nowMs) == 1_500)
+        #expect(futureAnchor.expectedPositionMs(clockOffsetMs: 0, nowLocalMs: nowMs) == 12_000)
+    }
 }

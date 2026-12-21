@@ -123,7 +123,12 @@ final class AppContainer {
         let player = PlayerService(state: playerState, mediaResolver: resolver, serverService: server, sessionService: sessionService, artworkImageCache: artworkImageCache, libraryService: library, audioStreamCache: cache, downloadService: download, cacheSettings: cacheSettings, replayGainSettings: replayGainSettings, crossfadeSettings: crossfadeSettings, toastService: toastService, statsService: stats, listenBrainzService: lb)
         _player = player
         playerService = player
-        jamSessionManager = JamBridgeSessionManager(service: jamService, playerService: player, toastService: toastService)
+        jamSessionManager = JamBridgeSessionManager(
+            service: jamService,
+            playerService: player,
+            toastService: toastService,
+            libraryService: library
+        )
 
         let nowPlaying = NowPlayingService(playerService: player, artworkImageCache: artworkImageCache)
         nowPlayingService = nowPlaying

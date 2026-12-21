@@ -257,6 +257,39 @@ actor PlayerService: PlayerServiceProtocol {
         try await play(tracks: tracks, startIndex: startIndex, markShuffled: false)
     }
 
+    /// Plays a Jam track directly, using `overrideStreamURL` (JamBridge stream proxy) when the song is
+    /// absent from the user's Navidrome account, or falling back to standard `mediaResolver` resolution.
+    func playJamTrack(
+        tracks: [DisplayableSong],
+        startIndex: Int,
+        overrideStreamURL: URL?,
+        overrideHeaders: [String: String]
+    ) async throws {
+        guard tracks.indices.contains(startIndex) else { return }
+        guard let overrideStreamURL else {
+            try await play(tracks: tracks, startIndex: startIndex, markShuffled: false)
+            return
+        }
+        guard let serverId = await MainActor.run(body: { serverService.state.activeServer?.id }) else {
+            await MainActor.run { state.playbackState = .error(.serverNotConfigured) }
+            throw CassetteError.serverNotConfigured
+        }
+        stoppedAtEndOfQueue = false
+        originalQueueOrder = nil
+        await MainActor.run {
+            state.isShuffled = false
+            state.originalQueueEndIndex = nil
+            state.isSmartShuffleActive = false
+            state.queue = tracks
+            state.currentIndex = startIndex
+            state.currentRadio = nil
+            state.playbackState = .loading
+        }
+        let song = tracks[startIndex]
+        let source = MediaSource.stream(overrideStreamURL, customHeaders: overrideHeaders)
+        await startPlayback(song: song, source: source, serverId: serverId)
+    }
+
     // MARK: - Play
 
     func play(tracks: [DisplayableSong], startIndex: Int) async throws {

@@ -11,7 +11,9 @@ import UIKit
 import AppKit
 #endif
 
-/// Full native sheet for starting, joining, and controlling a JamBridge listening session.
+/// Full native sheet for starting, joining, and collaborating in a JamBridge session.
+/// Playback controls live in Cassette's main player — this panel focuses on room state,
+/// collaborative queue, history, and suggestions.
 struct JamSessionSheet: View {
     @Environment(\.appContainer) private var container
     @Environment(\.dismiss) private var dismiss
@@ -21,7 +23,14 @@ struct JamSessionSheet: View {
         case join
     }
 
+    private enum RoomTab: Int, CaseIterable {
+        case queue
+        case history
+        case suggestions
+    }
+
     @State private var selectedTab: SetupTab = .start
+    @State private var roomTab: RoomTab = .queue
     @State private var displayName = ""
     @State private var roomName = ""
     @State private var selectedMode: JamMode = .syncedListen
@@ -30,6 +39,8 @@ struct JamSessionSheet: View {
     @State private var preview: JamRoomPreviewDTO?
     @State private var copiedCodeFeedback = false
     @State private var showAddSongsSheet = false
+    @State private var openPickerSuggestOnly = false
+    @State private var playlistTargetSong: DisplayableSong?
     @State private var showEndJamConfirm = false
     @State private var didInit = false
 
@@ -58,7 +69,7 @@ struct JamSessionSheet: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") { dismiss() }
+                    Button("Cerrar") { dismiss() }
                 }
                 if let jam, jam.isConfigured {
                     ToolbarItem(placement: .primaryAction) {
@@ -67,16 +78,19 @@ struct JamSessionSheet: View {
                         } label: {
                             Image(systemName: "gearshape")
                         }
-                        .accessibilityLabel("JamBridge Settings")
+                        .accessibilityLabel("Ajustes de JamBridge")
                     }
                 }
             }
         }
         #if os(macOS)
-        .frame(minWidth: 460, minHeight: 540)
+        .frame(minWidth: 460, minHeight: 560)
         #endif
         .sheet(isPresented: $showAddSongsSheet) {
-            JamAddSongsSheet()
+            JamAddSongsSheet(suggestOnly: openPickerSuggestOnly)
+        }
+        .sheet(item: $playlistTargetSong) { song in
+            AddToPlaylistSheet(song: song)
         }
         .task {
             guard !didInit, let container else { return }
@@ -111,11 +125,11 @@ struct JamSessionSheet: View {
                 .font(.system(size: 52))
                 .foregroundStyle(Color.cassetteAccent)
 
-            Text("Listen Together with JamBridge")
+            Text("Escucha en grupo con JamBridge")
                 .font(.title3.weight(.semibold))
                 .multilineTextAlignment(.center)
 
-            Text("Connect your self-hosted JamBridge server to start synchronized listening sessions and share a live collaborative queue.")
+            Text("Conecta tu servidor JamBridge para sincronizar reproducción en vivo con cola colaborativa, historial y sugerencias.")
                 .font(.cassetteBody)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -124,7 +138,7 @@ struct JamSessionSheet: View {
             NavigationLink {
                 JamBridgeSettingsView()
             } label: {
-                Text("Configure JamBridge")
+                Text("Configurar JamBridge")
                     .font(.headline)
                     .frame(maxWidth: 260)
                     .padding(.vertical, 12)
@@ -143,8 +157,8 @@ struct JamSessionSheet: View {
         Form {
             Section {
                 Picker("", selection: $selectedTab) {
-                    Text("Start Jam").tag(SetupTab.start)
-                    Text("Join Jam").tag(SetupTab.join)
+                    Text("Crear Jam").tag(SetupTab.start)
+                    Text("Unirse").tag(SetupTab.join)
                 }
                 .pickerStyle(.segmented)
                 .listRowBackground(Color.clear)
@@ -159,8 +173,8 @@ struct JamSessionSheet: View {
                 }
             }
 
-            Section("Profile") {
-                TextField("Your display name", text: $displayName)
+            Section("Perfil") {
+                TextField("Tu nombre", text: $displayName)
                     .autocorrectionDisabled()
             }
 
@@ -175,18 +189,18 @@ struct JamSessionSheet: View {
 
     @ViewBuilder
     private func startJamSections(jam: JamBridgeSessionManager) -> some View {
-        Section("Room Setup") {
-            TextField("Room name (optional)", text: $roomName)
+        Section("Configuración de sala") {
+            TextField("Nombre de la sala (opcional)", text: $roomName)
 
-            Picker("Audio Mode", selection: $selectedMode) {
-                Text("Synced Listening").tag(JamMode.syncedListen)
-                Text("Remote Speaker").tag(JamMode.remoteSpeaker)
+            Picker("Modo de audio", selection: $selectedMode) {
+                Text("Escucha sincronizada").tag(JamMode.syncedListen)
+                Text("Altavoz remoto").tag(JamMode.remoteSpeaker)
             }
 
-            Picker("Permissions", selection: $selectedPermission) {
-                Text("Everyone Controls").tag(JamPermissionMode.everyoneControls)
-                Text("Guests Queue Only").tag(JamPermissionMode.guestsQueueOnly)
-                Text("Host Only").tag(JamPermissionMode.hostOnly)
+            Picker("Permisos", selection: $selectedPermission) {
+                Text("Todos controlan").tag(JamPermissionMode.everyoneControls)
+                Text("Invitados solo cola").tag(JamPermissionMode.guestsQueueOnly)
+                Text("Solo anfitrión").tag(JamPermissionMode.hostOnly)
             }
         }
 
@@ -206,7 +220,7 @@ struct JamSessionSheet: View {
                     if jam.isConnecting {
                         ProgressView().controlSize(.small)
                     } else {
-                        Label("Start Jam", systemImage: "person.2.wave.2.fill")
+                        Label("Iniciar Jam", systemImage: "person.2.wave.2.fill")
                             .fontWeight(.semibold)
                     }
                     Spacer()
@@ -220,7 +234,7 @@ struct JamSessionSheet: View {
 
     @ViewBuilder
     private func joinJamSections(jam: JamBridgeSessionManager) -> some View {
-        Section("Room Code") {
+        Section("Código de sala") {
             TextField("", text: $joinCodeInput, prompt: Text(verbatim: "K7M-4P9"))
                 .font(.system(.title3, design: .monospaced).weight(.semibold))
                 .autocorrectionDisabled()
@@ -240,7 +254,7 @@ struct JamSessionSheet: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(preview.name)
                         .font(.headline)
-                    Text("\(preview.hostName) · \(preview.participantCount) listening")
+                    Text("Anfitrión: \(preview.hostName) · \(preview.participantCount) en sala")
                         .font(.cassetteCaption)
                         .foregroundStyle(.secondary)
                     if let track = preview.currentTrack {
@@ -269,7 +283,7 @@ struct JamSessionSheet: View {
                     if jam.isConnecting {
                         ProgressView().controlSize(.small)
                     } else {
-                        Label("Join Jam", systemImage: "arrow.right.circle.fill")
+                        Label("Unirse al Jam", systemImage: "arrow.right.circle.fill")
                             .fontWeight(.semibold)
                     }
                     Spacer()
@@ -279,7 +293,7 @@ struct JamSessionSheet: View {
         }
     }
 
-    // MARK: - State C: Active Room
+    // MARK: - State C: Active Room (NO Now Playing / Playback Controls here!)
 
     private func activeRoomView(jam: JamBridgeSessionManager, room: JamRoomSnapshotDTO) -> some View {
         List {
@@ -287,7 +301,7 @@ struct JamSessionSheet: View {
                 Section {
                     HStack(spacing: 8) {
                         Text(reaction.emoji).font(.title2)
-                        Text(reaction.fromName)
+                        Text("\(reaction.fromName) reaccionó")
                             .font(.subheadline.weight(.medium))
                         Spacer()
                     }
@@ -295,7 +309,7 @@ struct JamSessionSheet: View {
                 }
             }
 
-            // Room Code + Share Card
+            // Room Code + Share + Reactions
             Section {
                 VStack(spacing: CassetteSpacing.m) {
                     HStack {
@@ -315,11 +329,11 @@ struct JamSessionSheet: View {
                     }
 
                     Text(jam.formattedCode)
-                        .font(.system(size: 30, weight: .heavy, design: .monospaced))
+                        .font(.system(size: 28, weight: .heavy, design: .monospaced))
                         .tracking(4)
                         .foregroundStyle(Color.cassetteAccent)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
+                        .padding(.vertical, 8)
                         .background(Color.cassetteAccent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
 
                     HStack(spacing: CassetteSpacing.s) {
@@ -332,7 +346,7 @@ struct JamSessionSheet: View {
                             }
                         } label: {
                             Label(
-                                copiedCodeFeedback ? "Copied" : "Copy Code",
+                                copiedCodeFeedback ? "Copiado" : "Copiar código",
                                 systemImage: copiedCodeFeedback ? "checkmark" : "doc.on.doc"
                             )
                             .frame(maxWidth: .infinity)
@@ -342,9 +356,9 @@ struct JamSessionSheet: View {
                         if let shareURL = jam.shareURL {
                             ShareLink(
                                 item: shareURL,
-                                message: Text("Join my Jam on JamBridge — Code: \(jam.formattedCode)")
+                                message: Text("Únete a mi Jam — Código: \(jam.formattedCode)")
                             ) {
-                                Label("Share Link", systemImage: "square.and.arrow.up")
+                                Label("Compartir", systemImage: "square.and.arrow.up")
                                     .frame(maxWidth: .infinity)
                             }
                             .buttonStyle(.borderedProminent)
@@ -373,93 +387,59 @@ struct JamSessionSheet: View {
                 .padding(.vertical, 4)
             }
 
-            // Remote Playback Controls Card
-            if let track = room.currentTrack {
-                Section("Now Playing") {
-                    HStack(spacing: 12) {
-                        CoverArtView(id: track.coverArtId ?? track.songId, size: 52)
-                            .frame(width: 52, height: 52)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(track.title)
-                                .font(.headline)
-                                .lineLimit(1)
-                            Text(track.artist)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Text("Added by \(track.addedByName)")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                    }
-
-                    HStack(spacing: 28) {
-                        Spacer()
-                        Button {
-                            Task { await jam.requestPrevious() }
-                        } label: {
-                            Image(systemName: "backward.fill").font(.title3)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!jam.canControlPlayback)
-
-                        Button {
-                            Task { await jam.requestPlayPause() }
-                        } label: {
-                            Image(systemName: room.playback.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                                .font(.system(size: 38))
-                                .foregroundStyle(jam.canControlPlayback ? Color.cassetteAccent : .secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!jam.canControlPlayback)
-
-                        Button {
-                            Task { await jam.requestNext() }
-                        } label: {
-                            Image(systemName: "forward.fill").font(.title3)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!jam.canControlPlayback)
-                        Spacer()
-                    }
-                    .padding(.vertical, 4)
+            // Segmented Switcher: Cola · Historial · Sugerencias
+            Section {
+                Picker("", selection: $roomTab) {
+                    Text("Cola (\(room.queue.count))").tag(RoomTab.queue)
+                    Text("Historial (\(room.history.count))").tag(RoomTab.history)
+                    Text(room.suggestions.isEmpty ? "Sugerencias" : "Sugerencias (\(room.suggestions.count))")
+                        .tag(RoomTab.suggestions)
                 }
+                .pickerStyle(.segmented)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+            }
+
+            // Tab Body
+            switch roomTab {
+            case .queue:
+                queueSection(jam: jam, room: room)
+            case .history:
+                historySection(jam: jam, room: room)
+            case .suggestions:
+                suggestionsSection(jam: jam, room: room)
             }
 
             // Host Live Controls
             if jam.isHost {
-                Section("Host Controls") {
+                Section("Controles de anfitrión") {
                     Picker(
-                        "Audio Mode",
+                        "Modo de audio",
                         selection: Binding(
                             get: { room.mode },
                             set: { newMode in Task { await jam.requestUpdateSettings(mode: newMode) } }
                         )
                     ) {
-                        Text("Synced Listening").tag(JamMode.syncedListen)
-                        Text("Remote Speaker").tag(JamMode.remoteSpeaker)
+                        Text("Escucha sincronizada").tag(JamMode.syncedListen)
+                        Text("Altavoz remoto").tag(JamMode.remoteSpeaker)
                     }
 
                     Picker(
-                        "Permissions",
+                        "Permisos",
                         selection: Binding(
                             get: { room.permissionMode },
                             set: { newPerm in Task { await jam.requestUpdateSettings(permissionMode: newPerm) } }
                         )
                     ) {
-                        Text("Everyone Controls").tag(JamPermissionMode.everyoneControls)
-                        Text("Guests Queue Only").tag(JamPermissionMode.guestsQueueOnly)
-                        Text("Host Only").tag(JamPermissionMode.hostOnly)
+                        Text("Todos controlan").tag(JamPermissionMode.everyoneControls)
+                        Text("Invitados solo cola").tag(JamPermissionMode.guestsQueueOnly)
+                        Text("Solo anfitrión").tag(JamPermissionMode.hostOnly)
                     }
                 }
             }
 
             // Participants
-            Section("Participants (\(room.participants.count))") {
+            Section("Participantes (\(room.participants.count))") {
                 ForEach(room.participants) { participant in
                     HStack(spacing: 10) {
                         Circle()
@@ -471,7 +451,7 @@ struct JamSessionSheet: View {
                         Text(participant.name)
                             .fontWeight(participant.id == jam.participantId ? .semibold : .regular)
                         if participant.isHost {
-                            Text("Host")
+                            Text("Anfitrión")
                                 .font(.caption2.weight(.semibold))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -481,10 +461,10 @@ struct JamSessionSheet: View {
                         Spacer()
                         if jam.isHost && !participant.isHost {
                             Menu {
-                                Button("Make Host") {
+                                Button("Hacer anfitrión") {
                                     Task { await jam.requestTransferHost(to: participant.id) }
                                 }
-                                Button("Remove", role: .destructive) {
+                                Button("Expulsar", role: .destructive) {
                                     Task { await jam.requestKickParticipant(participant.id) }
                                 }
                             } label: {
@@ -497,79 +477,13 @@ struct JamSessionSheet: View {
                 }
             }
 
-            // Collaborative Queue
-            Section {
-                if jam.canEditQueue {
-                    Button {
-                        showAddSongsSheet = true
-                    } label: {
-                        Label("Add Songs to Jam", systemImage: "plus.circle.fill")
-                            .foregroundStyle(Color.cassetteAccent)
-                    }
-                }
-
-                if room.queue.isEmpty {
-                    Text("Queue is empty — add songs to start listening together.")
-                        .font(.cassetteCaption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(Array(room.queue.enumerated()), id: \.element.uid) { idx, track in
-                        let isCurrent = idx == room.currentIndex
-                        HStack(spacing: 10) {
-                            CoverArtView(id: track.coverArtId ?? track.songId, size: 40)
-                                .frame(width: 40, height: 40)
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(track.title)
-                                    .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                                    .foregroundStyle(isCurrent ? Color.cassetteAccent : .primary)
-                                    .lineLimit(1)
-                                Text(verbatim: "\(track.artist) · \(track.addedByName)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-
-                            if isCurrent {
-                                Image(systemName: room.playback.isPlaying ? "waveform" : "pause.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(Color.cassetteAccent)
-                            } else if jam.canEditQueue {
-                                Button(role: .destructive) {
-                                    Task { await jam.requestRemoveTrack(uid: track.uid) }
-                                } label: {
-                                    Image(systemName: "minus.circle")
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            guard jam.canControlPlayback else { return }
-                            Task { await jam.requestJump(to: idx) }
-                        }
-                    }
-
-                    if jam.canEditQueue && room.queue.count > 1 {
-                        Button("Clear Up Next", role: .destructive) {
-                            Task { await jam.requestClearUpNext() }
-                        }
-                    }
-                }
-            } header: {
-                Text("Jam Queue (\(room.queue.count))")
-            }
-
             // Leave / End Actions
             Section {
-                Button("Leave Jam", role: .destructive) {
+                Button("Salir del Jam", role: .destructive) {
                     Task { await jam.leaveJam() }
                 }
                 if jam.isHost {
-                    Button("End Jam for Everyone", role: .destructive) {
+                    Button("Terminar Jam para todos", role: .destructive) {
                         showEndJamConfirm = true
                     }
                 }
@@ -580,13 +494,237 @@ struct JamSessionSheet: View {
         #else
         .listStyle(.inset)
         #endif
-        .alert("End Jam for Everyone?", isPresented: $showEndJamConfirm) {
-            Button("End Jam", role: .destructive) {
+        .alert("¿Terminar el Jam para todos?", isPresented: $showEndJamConfirm) {
+            Button("Terminar Jam", role: .destructive) {
                 Task { await jam.endJam() }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancelar", role: .cancel) {}
         } message: {
-            Text("This closes the room for all participants.")
+            Text("Esto cierra la sala para todos los participantes.")
+        }
+    }
+
+    @ViewBuilder
+    private func queueSection(jam: JamBridgeSessionManager, room: JamRoomSnapshotDTO) -> some View {
+        Section {
+            Button {
+                openPickerSuggestOnly = !jam.canEditQueue
+                showAddSongsSheet = true
+            } label: {
+                Label(
+                    jam.canEditQueue ? "Agregar canciones o playlists" : "Sugerir canción al anfitrión",
+                    systemImage: jam.canEditQueue ? "plus.circle.fill" : "lightbulb.fill"
+                )
+                .foregroundStyle(Color.cassetteAccent)
+            }
+
+            if room.queue.isEmpty {
+                Text("La cola está vacía. Agrega canciones para escuchar juntos.")
+                    .font(.cassetteCaption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(room.queue.enumerated()), id: \.element.uid) { idx, track in
+                    let isCurrent = idx == room.currentIndex
+                    HStack(spacing: 10) {
+                        JamTrackArtwork(
+                            songId: track.songId,
+                            coverArtId: track.coverArtId,
+                            uid: track.uid
+                        )
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title)
+                                .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                .foregroundStyle(isCurrent ? Color.cassetteAccent : .primary)
+                                .lineLimit(1)
+                            Text(verbatim: "\(track.artist) · \(track.addedByName)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+
+                        if isCurrent {
+                            Image(systemName: room.playback.isPlaying ? "waveform" : "pause.fill")
+                                .font(.caption)
+                                .foregroundStyle(Color.cassetteAccent)
+                        }
+
+                        Menu {
+                            if jam.canControlPlayback && !isCurrent {
+                                Button {
+                                    Task { await jam.requestJump(to: idx) }
+                                } label: {
+                                    Label("Reproducir ahora", systemImage: "play.fill")
+                                }
+                            }
+                            if jam.isSongLocallyAccessibleCached(track.songId) != false {
+                                Button {
+                                    playlistTargetSong = track.toDisplayableSong()
+                                } label: {
+                                    Label("Agregar a mi playlist", systemImage: "text.badge.plus")
+                                }
+                            }
+                            if jam.canEditQueue && !isCurrent {
+                                Button(role: .destructive) {
+                                    Task { await jam.requestRemoveTrack(uid: track.uid) }
+                                } label: {
+                                    Label("Quitar de la cola", systemImage: "minus.circle")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        guard jam.canControlPlayback else { return }
+                        Task { await jam.requestJump(to: idx) }
+                    }
+                }
+
+                if jam.canEditQueue && room.queue.count > 1 {
+                    Button("Limpiar cola", role: .destructive) {
+                        Task { await jam.requestClearUpNext() }
+                    }
+                }
+            }
+        } header: {
+            Text("Cola colaborativa (\(room.queue.count))")
+        } footer: {
+            Text("Usa el reproductor principal de Cassette para pausar, adelantar o cambiar canción.")
+        }
+    }
+
+    @ViewBuilder
+    private func historySection(jam: JamBridgeSessionManager, room: JamRoomSnapshotDTO) -> some View {
+        Section {
+            if room.history.isEmpty {
+                Text("Aún no hay canciones en el historial de este Jam.")
+                    .font(.cassetteCaption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(room.history) { entry in
+                    let inaccessible = jam.isSongLocallyAccessibleCached(entry.songId) == false
+                    HStack(spacing: 10) {
+                        JamTrackArtwork(
+                            songId: entry.songId,
+                            coverArtId: entry.coverArtId,
+                            uid: entry.uid
+                        )
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.title)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                            Text(verbatim: "\(entry.artist) · \(entry.addedByName)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+
+                        Button {
+                            Task { await jam.requestAddHistoryEntry(entry, playNext: false) }
+                        } label: {
+                            Image(systemName: jam.canEditQueue ? "text.append" : "lightbulb")
+                                .foregroundStyle(Color.cassetteAccent)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(jam.canEditQueue ? "Agregar a la cola" : "Sugerir")
+
+                        Button {
+                            playlistTargetSong = entry.toDisplayableSong()
+                        } label: {
+                            Image(systemName: "text.badge.plus")
+                                .foregroundStyle(inaccessible ? Color.secondary.opacity(0.35) : .primary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(inaccessible)
+                        .accessibilityLabel("Agregar a mi playlist")
+                    }
+                }
+            }
+        } header: {
+            Text("Historial del Jam (\(room.history.count))")
+        }
+    }
+
+    @ViewBuilder
+    private func suggestionsSection(jam: JamBridgeSessionManager, room: JamRoomSnapshotDTO) -> some View {
+        Section {
+            Button {
+                openPickerSuggestOnly = true
+                showAddSongsSheet = true
+            } label: {
+                Label("Sugerir canción", systemImage: "lightbulb.fill")
+                    .foregroundStyle(Color.cassetteAccent)
+            }
+
+            if room.suggestions.isEmpty {
+                Text("No hay sugerencias pendientes. Los invitados pueden sugerir canciones incluso si el anfitrión no las tiene en su biblioteca.")
+                    .font(.cassetteCaption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(room.suggestions) { sug in
+                    let isMine = sug.addedById == jam.participantId
+                    HStack(spacing: 10) {
+                        JamTrackArtwork(
+                            songId: sug.songId,
+                            coverArtId: sug.coverArtId,
+                            uid: sug.uid
+                        )
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(sug.title)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                            Text(verbatim: "\(sug.artist) · Sugerida por \(sug.addedByName)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+
+                        if jam.isHost {
+                            Menu {
+                                Button {
+                                    Task { await jam.requestAcceptSuggestion(uid: sug.uid, playNext: true) }
+                                } label: {
+                                    Label("Aceptar como siguiente", systemImage: "text.insert")
+                                }
+                                Button {
+                                    Task { await jam.requestAcceptSuggestion(uid: sug.uid, playNext: false) }
+                                } label: {
+                                    Label("Aceptar al final de la cola", systemImage: "text.append")
+                                }
+                                Button(role: .destructive) {
+                                    Task { await jam.requestRejectSuggestion(uid: sug.uid) }
+                                } label: {
+                                    Label("Rechazar", systemImage: "xmark.circle")
+                                }
+                            } label: {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(.green)
+                            }
+                            .buttonStyle(.plain)
+                        } else if isMine {
+                            Button(role: .destructive) {
+                                Task { await jam.requestRejectSuggestion(uid: sug.uid) }
+                            } label: {
+                                Image(systemName: "xmark.circle")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("Sugerencias (\(room.suggestions.count))")
         }
     }
 
@@ -599,22 +737,23 @@ struct JamSessionSheet: View {
 
     private func statusBadgeText(jam: JamBridgeSessionManager, room: JamRoomSnapshotDTO) -> String {
         if jam.isReconnecting {
-            return String(localized: "Reconnecting…")
+            return "Reconectando…"
         }
         if room.mode == .remoteSpeaker {
             return jam.isHost
-                ? String(localized: "Remote Speaker · Playing on this device")
-                : String(localized: "Remote Speaker · Audio on host")
+                ? "Altavoz remoto · Suena aquí"
+                : "Altavoz remoto · Suena en anfitrión"
         }
-        return String(localized: "Synced Listening · \(room.onlineCount) online")
+        let sign = jam.clockOffsetMs >= 0 ? "+" : ""
+        return "Sincronizado · \(room.onlineCount) en línea · NTP \(sign)\(jam.clockOffsetMs) ms"
     }
 
     private func modeFooterDescription(_ mode: JamMode) -> String {
         switch mode {
         case .syncedListen:
-            return String(localized: "Every participant plays from Navidrome synced to the millisecond.")
+            return "Todos los participantes escuchan sincronizados con arranque programado."
         case .remoteSpeaker:
-            return String(localized: "Audio plays only on the host's speaker while guests control the shared queue.")
+            return "El audio suena solo en el anfitrión mientras todos comparten la cola."
         }
     }
 
@@ -638,86 +777,116 @@ struct JamSessionSheet: View {
     }
 }
 
-// MARK: - Inline Navidrome Search Sheet to Add Songs to the Jam
+// MARK: - Track Artwork with Proxy Fallback
+
+private struct JamTrackArtwork: View {
+    @Environment(\.appContainer) private var container
+    let songId: String
+    let coverArtId: String?
+    let uid: String
+
+    @State private var proxyURL: URL?
+    @State private var useProxy = false
+
+    var body: some View {
+        Group {
+            if useProxy, let proxyURL {
+                AsyncImage(url: proxyURL) { phase in
+                    if case .success(let image) = phase {
+                        image.resizable().scaledToFill()
+                    } else {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.secondary.opacity(0.2))
+                            .overlay(Image(systemName: "music.note").foregroundStyle(.secondary))
+                    }
+                }
+            } else {
+                CoverArtView(id: coverArtId ?? songId, size: 40)
+            }
+        }
+        .frame(width: 40, height: 40)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .task(id: uid) {
+            guard let jam = container?.jamSessionManager else { return }
+            if jam.isSongLocallyAccessibleCached(songId) == false {
+                proxyURL = await jam.proxyCoverURL(for: uid)
+                useProxy = proxyURL != nil
+            }
+        }
+    }
+}
+
+// MARK: - Full Browse + Playlists + Search Picker for Jam
 
 private struct JamAddSongsSheet: View {
     @Environment(\.appContainer) private var container
     @Environment(\.dismiss) private var dismiss
 
+    let suggestOnly: Bool
+
+    private enum PickerTab: Int, CaseIterable {
+        case songs
+        case playlists
+        case search
+    }
+
+    @State private var tab: PickerTab = .songs
     @State private var query = ""
-    @State private var songs: [DisplayableSong] = []
+    @State private var librarySongs: [DisplayableSong] = []
+    @State private var libraryOffset = 0
+    @State private var hasMoreLibrarySongs = true
+    @State private var isLoadingLibrary = false
+    @State private var playlists: [Playlist] = []
+    @State private var isLoadingPlaylists = false
+    @State private var searchSongs: [DisplayableSong] = []
     @State private var isSearching = false
-    @State private var addedIds: Set<String> = []
+    @State private var actedIds: Set<String> = []
+
+    private var jam: JamBridgeSessionManager? { container?.jamSessionManager }
+    private var canAddDirectly: Bool { !suggestOnly && (jam?.canEditQueue ?? false) }
 
     var body: some View {
         NavigationStack {
-            List {
-                if isSearching {
-                    HStack {
-                        Spacer()
-                        ProgressView()
-                        Spacer()
-                    }
-                } else if songs.isEmpty && !query.trimmingCharacters(in: .whitespaces).isEmpty {
-                    ContentUnavailableView("No results", systemImage: "magnifyingglass")
-                } else {
-                    ForEach(songs) { song in
-                        HStack(spacing: 10) {
-                            CoverArtView(id: song.coverArtId ?? song.id, size: 42)
-                                .frame(width: 42, height: 42)
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
+            VStack(spacing: 0) {
+                Picker("", selection: $tab) {
+                    Text("Canciones").tag(PickerTab.songs)
+                    Text("Playlists").tag(PickerTab.playlists)
+                    Text("Buscar").tag(PickerTab.search)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(song.title)
-                                    .font(.subheadline.weight(.medium))
-                                    .lineLimit(1)
-                                Text(song.artist ?? "")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-
-                            if addedIds.contains(song.id) {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.green)
-                            } else {
-                                Menu {
-                                    Button {
-                                        enqueue(song, playNext: true)
-                                    } label: {
-                                        Label("Play Next", systemImage: "text.insert")
-                                    }
-                                    Button {
-                                        enqueue(song, playNext: false)
-                                    } label: {
-                                        Label("Add to Queue", systemImage: "text.append")
-                                    }
-                                } label: {
-                                    Image(systemName: "plus.circle.fill")
-                                        .font(.title3)
-                                        .foregroundStyle(Color.cassetteAccent)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
+                switch tab {
+                case .songs:
+                    songsBrowserList
+                case .playlists:
+                    playlistsBrowserList
+                case .search:
+                    searchBrowserList
                 }
             }
-            .navigationTitle("Add Songs to Jam")
+            .navigationTitle(canAddDirectly ? "Agregar al Jam" : "Sugerir al anfitrión")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
-            .searchable(text: $query, prompt: "Search songs")
+            .searchable(text: $query, prompt: "Buscar canciones, artistas o álbumes")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button("Listo") { dismiss() }
                 }
+            }
+            .task {
+                await loadInitialLibrarySongs()
+                await loadPlaylists()
             }
             .task(id: query) {
                 let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && tab != .search {
+                    tab = .search
+                }
                 guard !trimmed.isEmpty, let library = container?.libraryService else {
-                    songs = []
+                    searchSongs = []
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(300))
@@ -725,20 +894,302 @@ private struct JamAddSongsSheet: View {
                 isSearching = true
                 defer { isSearching = false }
                 if let res = try? await library.search(trimmed) {
-                    songs = (res.song ?? []).map { DisplayableSong(from: $0) }
+                    searchSongs = (res.song ?? []).map { DisplayableSong(from: $0) }
                 }
             }
         }
         #if os(macOS)
-        .frame(minWidth: 420, minHeight: 460)
+        .frame(minWidth: 440, minHeight: 500)
         #endif
     }
 
+    private var songsBrowserList: some View {
+        List {
+            if isLoadingLibrary && librarySongs.isEmpty {
+                HStack { Spacer(); ProgressView(); Spacer() }
+            } else if librarySongs.isEmpty {
+                ContentUnavailableView("Sin canciones", systemImage: "music.note")
+            } else {
+                ForEach(librarySongs) { song in
+                    songRow(song)
+                }
+                if hasMoreLibrarySongs {
+                    Button {
+                        Task { await loadMoreLibrarySongs() }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isLoadingLibrary {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("Cargar más canciones")
+                            }
+                            Spacer()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var playlistsBrowserList: some View {
+        List {
+            if isLoadingPlaylists && playlists.isEmpty {
+                HStack { Spacer(); ProgressView(); Spacer() }
+            } else if playlists.isEmpty {
+                ContentUnavailableView("No hay playlists", systemImage: "music.note.list")
+            } else {
+                ForEach(playlists, id: \.id) { playlist in
+                    NavigationLink {
+                        JamPlaylistSongsView(
+                            playlist: playlist,
+                            canAddDirectly: canAddDirectly,
+                            actedIds: $actedIds
+                        )
+                    } label: {
+                        HStack(spacing: 10) {
+                            CoverArtView(id: playlist.coverArt ?? playlist.id, size: 42)
+                                .frame(width: 42, height: 42)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(playlist.name)
+                                    .font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                                Text("\(playlist.songCount) canciones")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var searchBrowserList: some View {
+        List {
+            if isSearching {
+                HStack { Spacer(); ProgressView(); Spacer() }
+            } else if searchSongs.isEmpty && !query.trimmingCharacters(in: .whitespaces).isEmpty {
+                ContentUnavailableView("Sin resultados", systemImage: "magnifyingglass")
+            } else if searchSongs.isEmpty {
+                ContentUnavailableView("Busca una canción", systemImage: "magnifyingglass")
+            } else {
+                ForEach(searchSongs) { song in
+                    songRow(song)
+                }
+            }
+        }
+    }
+
+    private func songRow(_ song: DisplayableSong) -> some View {
+        HStack(spacing: 10) {
+            CoverArtView(id: song.coverArtId ?? song.id, size: 42)
+                .frame(width: 42, height: 42)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(song.title)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Text(song.artist ?? "")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+
+            if actedIds.contains(song.id) {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            } else if canAddDirectly {
+                Menu {
+                    Button {
+                        enqueue(song, playNext: true)
+                    } label: {
+                        Label("Reproducir siguiente", systemImage: "text.insert")
+                    }
+                    Button {
+                        enqueue(song, playNext: false)
+                    } label: {
+                        Label("Agregar a la cola", systemImage: "text.append")
+                    }
+                    if jam?.isHost == false {
+                        Button {
+                            suggest(song)
+                        } label: {
+                            Label("Sugerir al anfitrión", systemImage: "lightbulb")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Color.cassetteAccent)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    suggest(song)
+                } label: {
+                    Image(systemName: "lightbulb.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.orange)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func loadInitialLibrarySongs() async {
+        guard librarySongs.isEmpty, let library = container?.libraryService else { return }
+        isLoadingLibrary = true
+        defer { isLoadingLibrary = false }
+        let pageSize = 150
+        if let raw = try? await library.allSongs(offset: 0, count: pageSize) {
+            librarySongs = raw.map { DisplayableSong(from: $0) }
+            libraryOffset = raw.count
+            hasMoreLibrarySongs = raw.count >= pageSize
+        } else if let random = try? await library.randomSongs(size: 60) {
+            librarySongs = random.map { DisplayableSong(from: $0) }
+            hasMoreLibrarySongs = false
+        }
+    }
+
+    private func loadMoreLibrarySongs() async {
+        guard !isLoadingLibrary, hasMoreLibrarySongs, let library = container?.libraryService else { return }
+        isLoadingLibrary = true
+        defer { isLoadingLibrary = false }
+        let pageSize = 150
+        if let raw = try? await library.allSongs(offset: libraryOffset, count: pageSize) {
+            librarySongs.append(contentsOf: raw.map { DisplayableSong(from: $0) })
+            libraryOffset += raw.count
+            hasMoreLibrarySongs = raw.count >= pageSize
+        } else {
+            hasMoreLibrarySongs = false
+        }
+    }
+
+    private func loadPlaylists() async {
+        guard playlists.isEmpty, let library = container?.libraryService else { return }
+        isLoadingPlaylists = true
+        defer { isLoadingPlaylists = false }
+        if let list = try? await library.playlists() {
+            playlists = list
+        }
+    }
+
     private func enqueue(_ song: DisplayableSong, playNext: Bool) {
-        guard let jam = container?.jamSessionManager else { return }
-        addedIds.insert(song.id)
+        guard let jam else { return }
+        actedIds.insert(song.id)
+        Task { await jam.requestAddSongs([song], playNext: playNext) }
+    }
+
+    private func suggest(_ song: DisplayableSong) {
+        guard let jam else { return }
+        actedIds.insert(song.id)
+        Task { await jam.requestSuggestSongs([song]) }
+    }
+}
+
+private struct JamPlaylistSongsView: View {
+    @Environment(\.appContainer) private var container
+    let playlist: Playlist
+    let canAddDirectly: Bool
+    @Binding var actedIds: Set<String>
+
+    @State private var songs: [DisplayableSong] = []
+    @State private var isLoading = true
+
+    private var jam: JamBridgeSessionManager? { container?.jamSessionManager }
+
+    var body: some View {
+        List {
+            if isLoading {
+                HStack { Spacer(); ProgressView(); Spacer() }
+            } else if songs.isEmpty {
+                ContentUnavailableView("Playlist vacía", systemImage: "music.note.list")
+            } else {
+                Section {
+                    Button {
+                        addAll()
+                    } label: {
+                        Label(
+                            canAddDirectly ? "Agregar toda la playlist (\(songs.count))" : "Sugerir canciones (\(min(songs.count, 20)))",
+                            systemImage: canAddDirectly ? "text.append" : "lightbulb.fill"
+                        )
+                        .foregroundStyle(Color.cassetteAccent)
+                    }
+                }
+                Section {
+                    ForEach(songs) { song in
+                        HStack(spacing: 10) {
+                            CoverArtView(id: song.coverArtId ?? song.id, size: 40)
+                                .frame(width: 40, height: 40)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(song.title).font(.subheadline).lineLimit(1)
+                                Text(song.artist ?? "").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            Spacer()
+                            if actedIds.contains(song.id) {
+                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                            } else if canAddDirectly {
+                                Menu {
+                                    Button {
+                                        actedIds.insert(song.id)
+                                        Task { await jam?.requestAddSongs([song], playNext: true) }
+                                    } label: {
+                                        Label("Reproducir siguiente", systemImage: "text.insert")
+                                    }
+                                    Button {
+                                        actedIds.insert(song.id)
+                                        Task { await jam?.requestAddSongs([song], playNext: false) }
+                                    } label: {
+                                        Label("Agregar a la cola", systemImage: "text.append")
+                                    }
+                                } label: {
+                                    Image(systemName: "plus.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(Color.cassetteAccent)
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                Button {
+                                    actedIds.insert(song.id)
+                                    Task { await jam?.requestSuggestSongs([song]) }
+                                } label: {
+                                    Image(systemName: "lightbulb.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(.orange)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle(playlist.name)
+        .task {
+            guard let library = container?.libraryService else { return }
+            isLoading = true
+            defer { isLoading = false }
+            if let detail = try? await library.playlist(id: playlist.id) {
+                songs = (detail.entry ?? []).map { DisplayableSong(from: $0) }
+            }
+        }
+    }
+
+    private func addAll() {
+        guard let jam, !songs.isEmpty else { return }
+        let batch = Array(songs.prefix(canAddDirectly ? 100 : 20))
+        for s in batch { actedIds.insert(s.id) }
         Task {
-            await jam.requestAddSongs([song], playNext: playNext)
+            if canAddDirectly {
+                await jam.requestAddSongs(batch, playNext: false)
+            } else {
+                await jam.requestSuggestSongs(batch)
+            }
         }
     }
 }

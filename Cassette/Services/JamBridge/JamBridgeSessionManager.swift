@@ -21,6 +21,7 @@ final class JamBridgeSessionManager {
     private let service: JamBridgeService
     private let playerService: any PlayerServiceProtocol
     private let toastService: ToastService
+    private let libraryService: (any LibraryServiceProtocol)?
 
     private(set) var isConfigured: Bool = false
     private(set) var room: JamRoomSnapshotDTO?
@@ -38,6 +39,7 @@ final class JamBridgeSessionManager {
 
     private var eventLoopTask: Task<Void, Never>?
     private var driftWatchdogTask: Task<Void, Never>?
+    private var scheduledPlayTask: Task<Void, Never>?
     private var pendingSeekTask: Task<Void, Never>?
     private var reactionClearTask: Task<Void, Never>?
     private var isIntentionallyLeaving: Bool = false
@@ -45,17 +47,21 @@ final class JamBridgeSessionManager {
     private var hasCalibratedClock: Bool = false
     private var lastAppliedStateVersion: Int = 0
     private var lastAppliedTrackUid: String?
-    private var lastRemoteSeekAt: Date = .distantPast
-    private var lastTrackStartAt: Date = .distantPast
+    private var applyGeneration: Int = 0
+    private var lastSyncAt: Date = .distantPast
+    private var seekCompMs: Int = 180
+    private var songAccessibilityCache: [String: Bool] = [:]
 
     init(
         service: JamBridgeService,
         playerService: any PlayerServiceProtocol,
-        toastService: ToastService
+        toastService: ToastService,
+        libraryService: (any LibraryServiceProtocol)? = nil
     ) {
         self.service = service
         self.playerService = playerService
         self.toastService = toastService
+        self.libraryService = libraryService
     }
 
     // MARK: - Derived State
@@ -355,6 +361,102 @@ final class JamBridgeSessionManager {
         try? await service.sendReaction(emoji)
     }
 
+    func requestSuggestSongs(_ songs: [DisplayableSong]) async {
+        guard isActive, !songs.isEmpty else { return }
+        do {
+            try await service.sendSuggestTracks(songs.map(JamTrackInputDTO.init(from:)))
+            toastService.showConfirmation(
+                songs.count == 1 ? "Sugerencia enviada al anfitrión" : "\(songs.count) sugerencias enviadas",
+                coverArtId: songs.first?.coverArtId
+            )
+        } catch {
+            lastErrorMessage = Self.describe(error)
+        }
+    }
+
+    func requestAcceptSuggestion(uid: String, playNext: Bool = false) async {
+        guard isHost else { return }
+        do {
+            try await service.sendAcceptSuggestion(uid: uid, playNext: playNext)
+        } catch {
+            lastErrorMessage = Self.describe(error)
+        }
+    }
+
+    func requestRejectSuggestion(uid: String) async {
+        guard isActive else { return }
+        do {
+            try await service.sendRejectSuggestion(uid: uid)
+        } catch {
+            lastErrorMessage = Self.describe(error)
+        }
+    }
+
+    func requestAddHistoryEntry(_ entry: JamHistoryEntryDTO, playNext: Bool = false) async {
+        guard isActive else { return }
+        let input = entry.toTrackInput()
+        do {
+            if canEditQueue {
+                try await service.sendAddTracks([input], playNext: playNext)
+                toastService.showConfirmation(
+                    playNext ? "Agregada como siguiente" : "Agregada a la cola del Jam",
+                    coverArtId: entry.coverArtId
+                )
+            } else {
+                try await service.sendSuggestTracks([input])
+                toastService.showConfirmation(
+                    "Sugerencia enviada al anfitrión",
+                    coverArtId: entry.coverArtId
+                )
+            }
+        } catch {
+            lastErrorMessage = Self.describe(error)
+        }
+    }
+
+    func isSongLocallyAccessibleCached(_ songId: String) -> Bool? {
+        songAccessibilityCache[songId]
+    }
+
+    /// Probes whether `songId` is accessible under the user's own Navidrome credentials (cached in RAM).
+    func checkSongLocallyAccessible(_ songId: String) async -> Bool {
+        if let cached = songAccessibilityCache[songId] {
+            return cached
+        }
+        guard let libraryService, let url = await libraryService.streamURL(songId: songId) else {
+            return true
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 3.5
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        do {
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                return true
+            }
+            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            let accessible = (http.statusCode == 200 || http.statusCode == 206)
+                && !contentType.contains("json")
+                && !contentType.contains("xml")
+                && !contentType.contains("html")
+            songAccessibilityCache[songId] = accessible
+            return accessible
+        } catch {
+            // On transient network error, assume accessible so we don't mistakenly proxy local songs
+            return true
+        }
+    }
+
+    func proxyCoverURL(for uid: String) async -> URL? {
+        guard let creds = credentials else { return nil }
+        return await service.proxyCoverURL(
+            code: creds.code,
+            uid: uid,
+            participantToken: creds.participantToken
+        )
+    }
+
     // MARK: - PlayerService Local Action Interceptors
 
     /// Intercepts tapping a track in Library/Album/Queue while a Jam is active.
@@ -399,17 +501,16 @@ final class JamBridgeSessionManager {
         return true
     }
 
-    /// Called by `PlayerService` when the user invokes pause locally (not from a remote Jam update).
-    /// Returns `true` if JamBridge handled/blocked the command and `PlayerService` should skip local execution.
+    /// Authoritative JamBridge model: local pause/resume/seek ONLY emit the WS command
+    /// and wait for the server's scheduled `room_state` anchor so every device fires in sync.
     func handleLocalPause() async -> Bool {
         guard isActive, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
         guard canControlPlayback else {
             showPermissionDeniedToast()
             return true
         }
-        let posMs = shouldPlayLocally ? max(0, Int((playerService.state.position * 1000.0).rounded())) : nil
-        Task { try? await service.sendPause(positionMs: posMs) }
-        return !shouldPlayLocally
+        Task { try? await service.sendPause(positionMs: nil) }
+        return true
     }
 
     func handleLocalResume() async -> Bool {
@@ -418,9 +519,8 @@ final class JamBridgeSessionManager {
             showPermissionDeniedToast()
             return true
         }
-        let posMs = shouldPlayLocally ? max(0, Int((playerService.state.position * 1000.0).rounded())) : nil
-        Task { try? await service.sendPlay(positionMs: posMs) }
-        return !shouldPlayLocally
+        Task { try? await service.sendPlay(positionMs: nil) }
+        return true
     }
 
     func handleLocalSeek(to position: TimeInterval) async -> Bool {
@@ -431,7 +531,7 @@ final class JamBridgeSessionManager {
         }
         let posMs = max(0, Int((position * 1000.0).rounded()))
         Task { try? await service.sendSeek(positionMs: posMs) }
-        return !shouldPlayLocally
+        return true
     }
 
     func handleLocalSkipToNext() async -> Bool {
@@ -513,8 +613,8 @@ final class JamBridgeSessionManager {
             isConnecting = false
             isReconnecting = false
 
-            if applyInitialSnapshot {
-                await applyRemoteRoom(creds.room, action: "join", actorId: nil)
+            if !applyInitialSnapshot {
+                suppressNextWelcomeApply = true
             }
 
             startDriftWatchdog()
@@ -548,7 +648,13 @@ final class JamBridgeSessionManager {
             }
 
         case .roomState(let snapshot, let action, let actorId):
+            let prevHostId = room?.hostId
             room = snapshot
+            if action == "host_transferred",
+               snapshot.hostId == credentials?.participantId,
+               prevHostId != snapshot.hostId {
+                toastService.showConfirmation("Ahora eres el anfitrión del Jam")
+            }
             await applyRemoteRoom(snapshot, action: action, actorId: actorId)
 
         case .participantJoined(let participant, let snapshot):
@@ -568,7 +674,10 @@ final class JamBridgeSessionManager {
 
         case .clockSynced(let offset):
             clockOffsetMs = offset
-            hasCalibratedClock = true
+            let sampleCount = await service.clockSampleCount()
+            if sampleCount >= 3 {
+                hasCalibratedClock = true
+            }
 
         case .kicked(let reason):
             isIntentionallyLeaving = true
@@ -636,22 +745,19 @@ final class JamBridgeSessionManager {
         }
         lastAppliedStateVersion = snapshot.stateVersion
 
+        // Cancel any previously scheduled start/seek and bump generation so superseded async loads abort.
+        scheduledPlayTask?.cancel()
+        scheduledPlayTask = nil
+        pendingSeekTask?.cancel()
+        pendingSeekTask = nil
+        applyGeneration += 1
+        let gen = applyGeneration
+
         let shouldPlay = (snapshot.mode == .syncedListen) || (credentials?.participantId == snapshot.hostId)
         let ps = playerService.state
 
-        // Do not seek-fight our own local play/pause/seek echo that just bounced back from the server.
-        let isOwnLocalControlEcho = (actorId != nil && actorId == credentials?.participantId)
-            && shouldPlay
-            && (action == "playback_play" || action == "playback_pause" || action == "playback_seek")
-        if isOwnLocalControlEcho {
-            return
-        }
-
         await JamPlaybackOrigin.$isApplyingRemoteState.withValue(true) {
             if !shouldPlay {
-                // Guest in remote_speaker mode: keep local speaker quiet while UI tracks remote playback.
-                pendingSeekTask?.cancel()
-                pendingSeekTask = nil
                 if ps.playbackState == .playing {
                     await playerService.pause()
                 }
@@ -661,8 +767,6 @@ final class JamBridgeSessionManager {
             guard !snapshot.queue.isEmpty,
                   snapshot.currentIndex >= 0,
                   snapshot.currentIndex < snapshot.queue.count else {
-                pendingSeekTask?.cancel()
-                pendingSeekTask = nil
                 if ps.playbackState == .playing {
                     await playerService.pause()
                 }
@@ -672,28 +776,78 @@ final class JamBridgeSessionManager {
 
             let targetTrack = snapshot.queue[snapshot.currentIndex]
             let targetSongs = snapshot.queue.map { $0.toDisplayableSong() }
-            let expectedMs = await service.expectedPositionMs(for: snapshot.playback)
-            let expectedSec = Double(expectedMs) / 1000.0
-
+            let anchor = snapshot.playback
             let trackChanged = (lastAppliedTrackUid != targetTrack.uid) || (ps.currentTrack?.id != targetTrack.songId)
 
             if trackChanged {
                 lastAppliedTrackUid = targetTrack.uid
-                lastTrackStartAt = Date()
-                pendingSeekTask?.cancel()
-                pendingSeekTask = nil
 
-                if snapshot.playback.isPlaying {
-                    do {
-                        try await playerService.play(tracks: targetSongs, startIndex: snapshot.currentIndex)
-                        if expectedSec > 1.2 {
-                            scheduleDeferredSeekOncePlaying(expectedAnchor: snapshot.playback, trackUid: targetTrack.uid)
+                // Determine whether this song is in the user's Navidrome account or needs JamBridge stream proxy.
+                let accessible = await checkSongLocallyAccessible(targetTrack.songId)
+                guard gen == applyGeneration else { return }
+
+                var overrideURL: URL?
+                var overrideHeaders: [String: String] = [:]
+                if !accessible, let creds = credentials,
+                   let proxied = await service.proxyStreamRequest(
+                       code: creds.code,
+                       uid: targetTrack.uid,
+                       participantToken: creds.participantToken
+                   ) {
+                    overrideURL = proxied.url
+                    overrideHeaders = proxied.headers
+                }
+                guard gen == applyGeneration else { return }
+
+                if anchor.isPlaying {
+                    let deltaMs = await service.scheduledDelayMs(for: anchor)
+                    // AudioStreaming begins emitting audio right away on play(), so when starting at 0 with a
+                    // future server lead we wait (delta - 250ms) first so iOS and Android start together.
+                    if anchor.anchorPositionMs == 0 && deltaMs > 250 {
+                        let waitMs = max(0, deltaMs - 250)
+                        scheduledPlayTask = Task { [weak self] in
+                            try? await Task.sleep(for: .milliseconds(waitMs))
+                            guard let self, !Task.isCancelled, self.applyGeneration == gen else { return }
+                            await JamPlaybackOrigin.$isApplyingRemoteState.withValue(true) {
+                                do {
+                                    try await self.playerService.playJamTrack(
+                                        tracks: targetSongs,
+                                        startIndex: snapshot.currentIndex,
+                                        overrideStreamURL: overrideURL,
+                                        overrideHeaders: overrideHeaders
+                                    )
+                                    self.lastSyncAt = Date()
+                                    self.scheduleDeferredSeekOncePlaying(
+                                        expectedAnchor: anchor,
+                                        trackUid: targetTrack.uid,
+                                        gen: gen
+                                    )
+                                } catch {
+                                    Logger.jam.error("JamBridge scheduled playJamTrack failed: \(error, privacy: .public)")
+                                }
+                            }
+                            self.scheduledPlayTask = nil
                         }
-                    } catch {
-                        Logger.jam.error("JamBridge failed starting track \(targetTrack.songId, privacy: .public): \(error, privacy: .public)")
+                    } else {
+                        do {
+                            try await playerService.playJamTrack(
+                                tracks: targetSongs,
+                                startIndex: snapshot.currentIndex,
+                                overrideStreamURL: overrideURL,
+                                overrideHeaders: overrideHeaders
+                            )
+                            lastSyncAt = Date()
+                            scheduleDeferredSeekOncePlaying(
+                                expectedAnchor: anchor,
+                                trackUid: targetTrack.uid,
+                                gen: gen
+                            )
+                        } catch {
+                            Logger.jam.error("JamBridge failed starting track \(targetTrack.songId, privacy: .public): \(error, privacy: .public)")
+                        }
                     }
                 } else {
-                    // Track changed while paused: update queue state without triggering an audio burst.
+                    let expectedSec = Double(anchor.anchorPositionMs) / 1000.0
                     ps.queue = targetSongs
                     ps.currentIndex = snapshot.currentIndex
                     ps.currentTrack = targetSongs[snapshot.currentIndex]
@@ -701,78 +855,121 @@ final class JamBridgeSessionManager {
                     if ps.playbackState == .playing {
                         await playerService.pause()
                     }
+                    lastSyncAt = Date()
                 }
             } else {
-                // Same track: update queue silently if tracks were added/removed/reordered
+                // Same track: update queue metadata in place without interrupting audio
                 if ps.queue.map(\.id) != targetSongs.map(\.id) || ps.currentIndex != snapshot.currentIndex {
                     ps.queue = targetSongs
                     ps.currentIndex = snapshot.currentIndex
                 }
 
-                // Sync play/pause state (using ensureJamPlayback so a cold/stopped AudioStreaming engine actually starts!)
-                if snapshot.playback.isPlaying {
-                    if ps.playbackState != .playing && ps.playbackState != .loading {
-                        lastTrackStartAt = Date()
-                        do {
-                            try await playerService.ensureJamPlayback(tracks: targetSongs, startIndex: snapshot.currentIndex)
-                            let localMs = Int((ps.position * 1000.0).rounded())
-                            if abs(localMs - expectedMs) >= 1200 {
-                                scheduleDeferredSeekOncePlaying(expectedAnchor: snapshot.playback, trackUid: targetTrack.uid)
-                            }
-                        } catch {
-                            Logger.jam.error("JamBridge ensureJamPlayback failed: \(error, privacy: .public)")
-                        }
-                    }
-                } else if ps.playbackState == .playing {
-                    pendingSeekTask?.cancel()
-                    pendingSeekTask = nil
-                    await playerService.pause()
-                }
+                let isPlaybackEvent = (
+                    action == "playback_play" ||
+                    action == "playback_pause" ||
+                    action == "playback_seek" ||
+                    action == "playback_prev" ||
+                    action == "welcome" ||
+                    action == "join"
+                )
+                guard isPlaybackEvent else { return }
 
-                // Explicit seek from another participant: snap immediately if engine is already playing/paused
-                if action == "playback_seek" {
-                    pendingSeekTask?.cancel()
-                    pendingSeekTask = nil
-                    await playerService.seek(to: expectedSec)
-                    lastRemoteSeekAt = Date()
-                } else if hasCalibratedClock,
-                          snapshot.playback.isPlaying,
-                          ps.playbackState == .playing,
-                          ps.position > 1.0,
-                          Date().timeIntervalSince(lastTrackStartAt) >= 3.0 {
-                    let localMs = Int((ps.position * 1000.0).rounded())
-                    if JamClockMath.shouldCorrectDrift(localPosMs: localMs, expectedPosMs: expectedMs, thresholdMs: 1200) {
-                        await playerService.seek(to: expectedSec)
-                        lastRemoteSeekAt = Date()
+                let deltaMs = await service.scheduledDelayMs(for: anchor)
+                let expectedMs = await service.expectedPositionMs(for: anchor)
+
+                if anchor.isPlaying {
+                    if deltaMs > 25 {
+                        if ps.playbackState == .playing {
+                            await playerService.pause()
+                        }
+                        let localMs = Int((ps.position * 1000.0).rounded())
+                        if abs(localMs - anchor.anchorPositionMs) > 150 {
+                            await playerService.seek(to: Double(anchor.anchorPositionMs) / 1000.0)
+                        }
+                        scheduledPlayTask = Task { [weak self] in
+                            try? await Task.sleep(for: .milliseconds(deltaMs))
+                            guard let self, !Task.isCancelled, self.applyGeneration == gen else { return }
+                            await JamPlaybackOrigin.$isApplyingRemoteState.withValue(true) {
+                                do {
+                                    try await self.playerService.ensureJamPlayback(
+                                        tracks: targetSongs,
+                                        startIndex: snapshot.currentIndex
+                                    )
+                                    self.lastSyncAt = Date()
+                                } catch {
+                                    Logger.jam.error("JamBridge scheduled resume failed: \(error, privacy: .public)")
+                                }
+                            }
+                            self.scheduledPlayTask = nil
+                        }
+                    } else {
+                        if ps.playbackState != .playing && ps.playbackState != .loading {
+                            do {
+                                try await playerService.ensureJamPlayback(
+                                    tracks: targetSongs,
+                                    startIndex: snapshot.currentIndex
+                                )
+                            } catch {
+                                Logger.jam.error("JamBridge ensureJamPlayback failed: \(error, privacy: .public)")
+                            }
+                        }
+                        let localMs = Int((ps.position * 1000.0).rounded())
+                        if action == "playback_seek" || abs(localMs - expectedMs) > 350 {
+                            await measuredSeek(toMs: expectedMs + seekCompMs)
+                        }
+                        lastSyncAt = Date()
                     }
+                } else {
+                    if ps.playbackState == .playing {
+                        await playerService.pause()
+                    }
+                    let localMs = Int((ps.position * 1000.0).rounded())
+                    if abs(localMs - anchor.anchorPositionMs) > 150 {
+                        await playerService.seek(to: Double(anchor.anchorPositionMs) / 1000.0)
+                    }
+                    lastSyncAt = Date()
                 }
             }
         }
     }
 
+    private func measuredSeek(toMs targetMs: Int) async {
+        let clamped = max(0, targetMs)
+        let t0 = Date()
+        await playerService.seek(to: Double(clamped) / 1000.0)
+        let elapsedMs = min(500, max(0, Int((Date().timeIntervalSince(t0) * 1000.0).rounded())))
+        seekCompMs = ((seekCompMs * 3) + elapsedMs) / 4
+    }
+
     /// Waits until `AudioStreaming` has buffered and begun producing frames before issuing a single
-    /// corrective seek (calling `seek()` immediately after `play()` flushes the nascent buffer and stalls audio).
-    private func scheduleDeferredSeekOncePlaying(expectedAnchor: JamPlaybackAnchorDTO, trackUid: String) {
+    /// corrective seek (calling `seek()` immediately after `play()` flushes the nascent buffer).
+    private func scheduleDeferredSeekOncePlaying(
+        expectedAnchor: JamPlaybackAnchorDTO,
+        trackUid: String,
+        gen: Int
+    ) {
         pendingSeekTask?.cancel()
         pendingSeekTask = Task { [weak self] in
-            for _ in 0..<20 {
-                try? await Task.sleep(for: .milliseconds(250))
-                guard let self, !Task.isCancelled else { return }
+            for _ in 0..<24 {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard let self, !Task.isCancelled, self.applyGeneration == gen else { return }
                 guard self.room?.currentTrack?.uid == trackUid,
                       self.room?.playback.isPlaying == true else { return }
                 let ps = self.playerService.state
-                if ps.playbackState == .playing && ps.position > 0.15 {
+                if ps.playbackState == .playing && ps.position > 0.12 {
                     let targetMs = await self.service.expectedPositionMs(for: expectedAnchor)
                     let localMs = Int((ps.position * 1000.0).rounded())
-                    if abs(localMs - targetMs) >= 1000 {
+                    if abs(localMs - targetMs) >= 400 {
                         await JamPlaybackOrigin.$isApplyingRemoteState.withValue(true) {
-                            await self.playerService.seek(to: Double(targetMs) / 1000.0)
+                            await self.measuredSeek(toMs: targetMs + self.seekCompMs)
                         }
-                        self.lastRemoteSeekAt = Date()
+                        self.lastSyncAt = Date()
                     }
+                    self.pendingSeekTask = nil
                     return
                 }
             }
+            self?.pendingSeekTask = nil
         }
     }
 
@@ -780,7 +977,7 @@ final class JamBridgeSessionManager {
         driftWatchdogTask?.cancel()
         driftWatchdogTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(4))
+                try? await Task.sleep(for: .seconds(1))
                 guard let self, !Task.isCancelled else { break }
                 await self.checkAndCorrectDriftIfNeeded()
             }
@@ -788,33 +985,34 @@ final class JamBridgeSessionManager {
     }
 
     private func checkAndCorrectDriftIfNeeded() async {
-        // Only drift-correct when NTP clock is calibrated, we are in multi-device synced_listen,
-        // AudioStreaming is genuinely advancing (>1.5s), and we haven't recently started/seeked.
         guard isConnected,
               hasCalibratedClock,
               shouldPlayLocally,
               let room,
               room.mode == .syncedListen,
-              room.onlineCount >= 2,
               room.playback.isPlaying,
               playerService.state.playbackState == .playing,
-              playerService.state.position > 1.5,
-              Date().timeIntervalSince(lastTrackStartAt) >= 5.0,
-              Date().timeIntervalSince(lastRemoteSeekAt) >= 8.0 else {
+              playerService.state.position > 0.8,
+              scheduledPlayTask == nil,
+              pendingSeekTask == nil,
+              Date().timeIntervalSince(lastSyncAt) >= 2.5 else {
             return
         }
+        let deltaMs = await service.scheduledDelayMs(for: room.playback)
+        if deltaMs > 0 { return }
+
         let expectedMs = await service.expectedPositionMs(for: room.playback)
         let localMs = Int((playerService.state.position * 1000.0).rounded())
         let durMs = room.currentTrack?.durationMs ?? 0
         if durMs > 0 && expectedMs >= durMs - 1500 {
             return
         }
-        if JamClockMath.shouldCorrectDrift(localPosMs: localMs, expectedPosMs: expectedMs, thresholdMs: 1200) {
+        if JamClockMath.shouldCorrectDrift(localPosMs: localMs, expectedPosMs: expectedMs, thresholdMs: 400) {
             Logger.jam.debug("JamBridge drift correction: local=\(localMs)ms expected=\(expectedMs)ms")
             await JamPlaybackOrigin.$isApplyingRemoteState.withValue(true) {
-                await playerService.seek(to: Double(expectedMs) / 1000.0)
+                await measuredSeek(toMs: expectedMs + seekCompMs)
             }
-            lastRemoteSeekAt = Date()
+            lastSyncAt = Date()
         }
     }
 
@@ -823,10 +1021,13 @@ final class JamBridgeSessionManager {
         eventLoopTask = nil
         driftWatchdogTask?.cancel()
         driftWatchdogTask = nil
+        scheduledPlayTask?.cancel()
+        scheduledPlayTask = nil
         pendingSeekTask?.cancel()
         pendingSeekTask = nil
         reactionClearTask?.cancel()
         reactionClearTask = nil
+        applyGeneration += 1
         Task { await service.disconnect() }
         room = nil
         credentials = nil
@@ -838,6 +1039,7 @@ final class JamBridgeSessionManager {
         lastReaction = nil
         lastAppliedStateVersion = 0
         lastAppliedTrackUid = nil
+        songAccessibilityCache.removeAll()
     }
 
     private func showPermissionDeniedToast() {

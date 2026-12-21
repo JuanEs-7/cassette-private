@@ -142,6 +142,97 @@ nonisolated struct JamTrackInputDTO: Codable, Sendable, Equatable {
     }
 }
 
+nonisolated struct JamHistoryEntryDTO: Codable, Sendable, Equatable, Hashable, Identifiable {
+    let uid: String
+    let songId: String
+    let title: String
+    let artist: String
+    let album: String?
+    let durationMs: Int
+    let coverArtId: String?
+    let isrc: String?
+    let addedById: String
+    let addedByName: String
+    let addedAtMs: Int64
+    let playedAtMs: Int64
+
+    var id: String { "\(uid)_\(playedAtMs)" }
+
+    enum CodingKeys: String, CodingKey {
+        case uid, title, artist, album, isrc
+        case songId = "song_id"
+        case durationMs = "duration_ms"
+        case coverArtId = "cover_art_id"
+        case addedById = "added_by_id"
+        case addedByName = "added_by_name"
+        case addedAtMs = "added_at_ms"
+        case playedAtMs = "played_at_ms"
+    }
+
+    func toTrackInput() -> JamTrackInputDTO {
+        JamTrackInputDTO(
+            songId: songId,
+            title: title,
+            artist: artist,
+            album: album,
+            durationMs: durationMs,
+            coverArtId: coverArtId,
+            isrc: isrc
+        )
+    }
+
+    func toDisplayableSong() -> DisplayableSong {
+        DisplayableSong(
+            id: songId,
+            title: title,
+            artist: artist,
+            albumId: nil,
+            albumName: album,
+            artistId: nil,
+            genre: nil,
+            duration: TimeInterval(max(0, durationMs)) / 1000.0,
+            trackNumber: nil,
+            isDownloaded: false,
+            coverArtId: coverArtId ?? songId,
+            audioFormat: nil,
+            replayGainTrackGain: nil,
+            replayGainTrackPeak: nil,
+            replayGainAlbumGain: nil,
+            replayGainAlbumPeak: nil,
+            replayGainBaseGain: nil,
+            replayGainFallbackGain: nil
+        )
+    }
+}
+
+nonisolated struct JamSuggestionDTO: Codable, Sendable, Equatable, Hashable, Identifiable {
+    let uid: String
+    let songId: String
+    let title: String
+    let artist: String
+    let album: String?
+    let durationMs: Int
+    let coverArtId: String?
+    let isrc: String?
+    let addedById: String
+    let addedByName: String
+    let addedAtMs: Int64
+    let suggestedAtMs: Int64
+
+    var id: String { uid }
+
+    enum CodingKeys: String, CodingKey {
+        case uid, title, artist, album, isrc
+        case songId = "song_id"
+        case durationMs = "duration_ms"
+        case coverArtId = "cover_art_id"
+        case addedById = "added_by_id"
+        case addedByName = "added_by_name"
+        case addedAtMs = "added_at_ms"
+        case suggestedAtMs = "suggested_at_ms"
+    }
+}
+
 nonisolated struct JamPlaybackAnchorDTO: Codable, Sendable, Equatable {
     let isPlaying: Bool
     let anchorPositionMs: Int
@@ -153,6 +244,14 @@ nonisolated struct JamPlaybackAnchorDTO: Codable, Sendable, Equatable {
         case anchorPositionMs = "anchor_position_ms"
         case anchorServerTimeMs = "anchor_server_time_ms"
         case playbackRate = "playback_rate"
+    }
+
+    func scheduledDelayMs(
+        clockOffsetMs: Int64,
+        nowLocalMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> Int64 {
+        let estimatedServerNow = nowLocalMs + clockOffsetMs
+        return anchorServerTimeMs - estimatedServerNow
     }
 
     func expectedPositionMs(
@@ -203,9 +302,58 @@ nonisolated struct JamRoomSnapshotDTO: Codable, Sendable, Equatable {
     let currentIndex: Int
     let playback: JamPlaybackAnchorDTO
     let queue: [JamTrackDTO]
+    let history: [JamHistoryEntryDTO]
+    let suggestions: [JamSuggestionDTO]
     let participants: [JamParticipantDTO]
     let stateVersion: Int
     let serverTimeMs: Int64
+
+    init(
+        code: String,
+        name: String,
+        mode: JamMode,
+        permissionMode: JamPermissionMode,
+        hostId: String,
+        currentIndex: Int,
+        playback: JamPlaybackAnchorDTO,
+        queue: [JamTrackDTO],
+        history: [JamHistoryEntryDTO] = [],
+        suggestions: [JamSuggestionDTO] = [],
+        participants: [JamParticipantDTO],
+        stateVersion: Int,
+        serverTimeMs: Int64
+    ) {
+        self.code = code
+        self.name = name
+        self.mode = mode
+        self.permissionMode = permissionMode
+        self.hostId = hostId
+        self.currentIndex = currentIndex
+        self.playback = playback
+        self.queue = queue
+        self.history = history
+        self.suggestions = suggestions
+        self.participants = participants
+        self.stateVersion = stateVersion
+        self.serverTimeMs = serverTimeMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        code = try c.decode(String.self, forKey: .code)
+        name = try c.decode(String.self, forKey: .name)
+        mode = try c.decode(JamMode.self, forKey: .mode)
+        permissionMode = try c.decode(JamPermissionMode.self, forKey: .permissionMode)
+        hostId = try c.decode(String.self, forKey: .hostId)
+        currentIndex = try c.decode(Int.self, forKey: .currentIndex)
+        playback = try c.decode(JamPlaybackAnchorDTO.self, forKey: .playback)
+        queue = try c.decodeIfPresent([JamTrackDTO].self, forKey: .queue) ?? []
+        history = try c.decodeIfPresent([JamHistoryEntryDTO].self, forKey: .history) ?? []
+        suggestions = try c.decodeIfPresent([JamSuggestionDTO].self, forKey: .suggestions) ?? []
+        participants = try c.decodeIfPresent([JamParticipantDTO].self, forKey: .participants) ?? []
+        stateVersion = try c.decode(Int.self, forKey: .stateVersion)
+        serverTimeMs = try c.decode(Int64.self, forKey: .serverTimeMs)
+    }
 
     var currentTrack: JamTrackDTO? {
         guard currentIndex >= 0 && currentIndex < queue.count else { return nil }
@@ -217,7 +365,7 @@ nonisolated struct JamRoomSnapshotDTO: Codable, Sendable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case code, name, mode, playback, queue, participants
+        case code, name, mode, playback, queue, history, suggestions, participants
         case permissionMode = "permission_mode"
         case hostId = "host_id"
         case currentIndex = "current_index"
@@ -316,6 +464,11 @@ nonisolated enum JamBridgeError: Error, Sendable, Equatable {
     case notConnected
 }
 
+nonisolated struct JamClockSample: Sendable, Equatable {
+    let offsetMs: Int64
+    let rttMs: Int64
+}
+
 nonisolated enum JamClockMath {
     static func computeOffsetMs(
         t1ClientSend: Int64,
@@ -326,13 +479,27 @@ nonisolated enum JamClockMath {
         ((t2ServerRecv - t1ClientSend) + (t3ServerSend - t4ClientRecv)) / 2
     }
 
+    static func computeRttMs(
+        t1ClientSend: Int64,
+        t2ServerRecv: Int64,
+        t3ServerSend: Int64,
+        t4ClientRecv: Int64
+    ) -> Int64 {
+        max(0, (t4ClientRecv - t1ClientSend) - (t3ServerSend - t2ServerRecv))
+    }
+
+    static func pickBestOffsetMs(_ samples: [JamClockSample]) -> Int64 {
+        guard let best = samples.min(by: { $0.rttMs < $1.rttMs }) else { return 0 }
+        return best.offsetMs
+    }
+
     static func median(_ samples: [Int64]) -> Int64 {
         guard !samples.isEmpty else { return 0 }
         let sorted = samples.sorted()
         return sorted[sorted.count / 2]
     }
 
-    static func shouldCorrectDrift(localPosMs: Int, expectedPosMs: Int, thresholdMs: Int = 550) -> Bool {
+    static func shouldCorrectDrift(localPosMs: Int, expectedPosMs: Int, thresholdMs: Int = 400) -> Bool {
         abs(localPosMs - expectedPosMs) >= thresholdMs
     }
 }

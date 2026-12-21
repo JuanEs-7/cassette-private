@@ -51,6 +51,11 @@ private nonisolated struct QueueAddJamWsPayload: Encodable, Sendable {
     let play_next: Bool
 }
 
+private nonisolated struct SuggestAddJamWsPayload: Encodable, Sendable {
+    let type = "suggest_add"
+    let tracks: [JamTrackInputDTO]
+}
+
 private nonisolated struct JamInboundEnvelope: Decodable, Sendable {
     let type: String
     let participant_id: String?
@@ -85,7 +90,7 @@ actor JamBridgeService {
     private var wsTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
-    private var clockSamples: [Int64] = []
+    private var clockSamples: [JamClockSample] = []
     private var clockOffsetMs: Int64 = 0
 
     init(
@@ -338,8 +343,69 @@ actor JamBridgeService {
         clockOffsetMs
     }
 
+    func clockSampleCount() -> Int {
+        clockSamples.count
+    }
+
     func expectedPositionMs(for anchor: JamPlaybackAnchorDTO) -> Int {
         anchor.expectedPositionMs(clockOffsetMs: clockOffsetMs)
+    }
+
+    func scheduledDelayMs(for anchor: JamPlaybackAnchorDTO) -> Int64 {
+        anchor.scheduledDelayMs(clockOffsetMs: clockOffsetMs)
+    }
+
+    func proxyStreamRequest(
+        code: String,
+        uid: String,
+        participantToken: String
+    ) async -> (url: URL, headers: [String: String])? {
+        guard let cfg = await currentConfiguration() else { return nil }
+        let cleanCode = Self.normalizeRoomCode(code)
+        guard var components = URLComponents(
+            url: cfg.baseURL.appendingPathComponent("v1/rooms/\(cleanCode)/stream/\(uid)"),
+            resolvingAgainstBaseURL: false
+        ) else {
+            return nil
+        }
+        var items = [
+            URLQueryItem(name: "token", value: participantToken),
+            URLQueryItem(name: "format", value: "mp3"),
+            URLQueryItem(name: "max_bitrate", value: "320"),
+        ]
+        var headers: [String: String] = [:]
+        if let key = cfg.apiKey, !key.isEmpty {
+            headers["X-API-Key"] = key
+            items.append(URLQueryItem(name: "api_key", value: key))
+        }
+        components.queryItems = items
+        guard let url = components.url else { return nil }
+        return (url, headers)
+    }
+
+    func proxyCoverURL(
+        code: String,
+        uid: String,
+        participantToken: String,
+        size: Int = 300
+    ) async -> URL? {
+        guard let cfg = await currentConfiguration() else { return nil }
+        let cleanCode = Self.normalizeRoomCode(code)
+        guard var components = URLComponents(
+            url: cfg.baseURL.appendingPathComponent("v1/rooms/\(cleanCode)/cover/\(uid)"),
+            resolvingAgainstBaseURL: false
+        ) else {
+            return nil
+        }
+        var items = [
+            URLQueryItem(name: "token", value: participantToken),
+            URLQueryItem(name: "size", value: String(size)),
+        ]
+        if let key = cfg.apiKey, !key.isEmpty {
+            items.append(URLQueryItem(name: "api_key", value: key))
+        }
+        components.queryItems = items
+        return components.url
     }
 
     func connectWebSocket(credentials: JamSessionCredentialsDTO) async throws -> AsyncStream<JamEvent> {
@@ -376,16 +442,17 @@ actor JamBridgeService {
         }
 
         self.heartbeatTask = Task { [weak self] in
-            await self?.sendClockPing()
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled else { return }
-            await self?.sendClockPing()
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled else { return }
-            await self?.sendClockPing()
+            // 5 rapid NTP pings 150ms apart for tight min-RTT calibration, then 1 every 10s
+            for i in 0..<5 {
+                if i > 0 {
+                    try? await Task.sleep(for: .milliseconds(150))
+                }
+                guard !Task.isCancelled else { return }
+                await self?.sendClockPing()
+            }
 
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(25))
+                try? await Task.sleep(for: .seconds(10))
                 guard !Task.isCancelled else { break }
                 await self?.sendClockPing()
             }
@@ -459,6 +526,22 @@ actor JamBridgeService {
 
     func sendClearQueue(keepCurrent: Bool = true) async throws {
         try await sendJSONObject(["type": "queue_clear", "keep_current": keepCurrent])
+    }
+
+    func sendSuggestTracks(_ tracks: [JamTrackInputDTO]) async throws {
+        guard !tracks.isEmpty else { return }
+        let payload = SuggestAddJamWsPayload(tracks: tracks)
+        let data = try JSONEncoder().encode(payload)
+        guard let text = String(data: data, encoding: .utf8) else { return }
+        try await sendRawText(text)
+    }
+
+    func sendAcceptSuggestion(uid: String, playNext: Bool = false) async throws {
+        try await sendJSONObject(["type": "suggest_accept", "uid": uid, "play_next": playNext])
+    }
+
+    func sendRejectSuggestion(uid: String) async throws {
+        try await sendJSONObject(["type": "suggest_reject", "uid": uid])
     }
 
     func sendUpdateSettings(mode: JamMode? = nil, permissionMode: JamPermissionMode? = nil, name: String? = nil) async throws {
@@ -560,15 +643,21 @@ actor JamBridgeService {
                 return nil
             }
             let t4 = Int64(Date().timeIntervalSince1970 * 1000)
-            let sample = JamClockMath.computeOffsetMs(
+            let offset = JamClockMath.computeOffsetMs(
                 t1ClientSend: t1,
                 t2ServerRecv: t2,
                 t3ServerSend: t3,
                 t4ClientRecv: t4
             )
-            clockSamples.append(sample)
-            if clockSamples.count > 7 { clockSamples.removeFirst() }
-            clockOffsetMs = JamClockMath.median(clockSamples)
+            let rtt = JamClockMath.computeRttMs(
+                t1ClientSend: t1,
+                t2ServerRecv: t2,
+                t3ServerSend: t3,
+                t4ClientRecv: t4
+            )
+            clockSamples.append(JamClockSample(offsetMs: offset, rttMs: rtt))
+            if clockSamples.count > 8 { clockSamples.removeFirst() }
+            clockOffsetMs = JamClockMath.pickBestOffsetMs(clockSamples)
             return .clockSynced(offsetMs: clockOffsetMs)
 
         case "welcome":
