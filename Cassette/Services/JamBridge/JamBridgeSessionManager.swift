@@ -6,6 +6,7 @@
 import Foundation
 import Observation
 import OSLog
+import SwiftSonic
 
 /// Observable MainActor coordinator that bridges `JamBridgeService` (REST + WebSocket + NTP)
 /// with Cassette's `PlayerService` and SwiftUI views.
@@ -24,8 +25,12 @@ final class JamBridgeSessionManager {
     private let libraryService: (any LibraryServiceProtocol)?
 
     private(set) var isConfigured: Bool = false
-    private(set) var room: JamRoomSnapshotDTO?
-    private(set) var credentials: JamSessionCredentialsDTO?
+    private(set) var room: JamRoomSnapshotDTO? {
+        didSet { rebuildMediaLookup() }
+    }
+    private(set) var credentials: JamSessionCredentialsDTO? {
+        didSet { rebuildMediaLookup() }
+    }
     private(set) var isConnecting: Bool = false
     private(set) var isConnected: Bool = false
     private(set) var isReconnecting: Bool = false
@@ -41,6 +46,7 @@ final class JamBridgeSessionManager {
     private var driftWatchdogTask: Task<Void, Never>?
     private var scheduledPlayTask: Task<Void, Never>?
     private var pendingSeekTask: Task<Void, Never>?
+    private var streamRetryTask: Task<Void, Never>?
     private var reactionClearTask: Task<Void, Never>?
     private var isIntentionallyLeaving: Bool = false
     private var suppressNextWelcomeApply: Bool = false
@@ -51,6 +57,10 @@ final class JamBridgeSessionManager {
     private var lastSyncAt: Date = .distantPast
     private var seekCompMs: Int = 180
     private var songAccessibilityCache: [String: Bool] = [:]
+    @ObservationIgnored private var uidByMediaId: [String: String] = [:]
+    @ObservationIgnored private var peerMediaIds: Set<String> = []
+    @ObservationIgnored private var retryTrackUid: String?
+    @ObservationIgnored private var retryCountForUid: Int = 0
 
     init(
         service: JamBridgeService,
@@ -522,6 +532,90 @@ final class JamBridgeSessionManager {
         )
     }
 
+    private func rebuildMediaLookup() {
+        uidByMediaId.removeAll(keepingCapacity: true)
+        peerMediaIds.removeAll(keepingCapacity: true)
+        guard let room else { return }
+        let myId = credentials?.participantId
+        func register(uid: String, songId: String, coverArtId: String?, addedById: String) {
+            guard !uid.isEmpty else { return }
+            let isPeer = (myId == nil) || (addedById != myId)
+            if !songId.isEmpty {
+                uidByMediaId[songId] = uid
+                if isPeer && songAccessibilityCache[songId] != true {
+                    peerMediaIds.insert(songId)
+                }
+            }
+            if let coverArtId, !coverArtId.isEmpty {
+                uidByMediaId[coverArtId] = uid
+                if isPeer && songAccessibilityCache[coverArtId] != true {
+                    peerMediaIds.insert(coverArtId)
+                }
+            }
+        }
+        for s in room.suggestions {
+            register(uid: s.uid, songId: s.songId, coverArtId: s.coverArtId, addedById: s.addedById)
+        }
+        for h in room.history {
+            register(uid: h.uid, songId: h.songId, coverArtId: h.coverArtId, addedById: h.addedById)
+        }
+        for q in room.queue {
+            register(uid: q.uid, songId: q.songId, coverArtId: q.coverArtId, addedById: q.addedById)
+        }
+    }
+
+    func isPeerMediaId(_ mediaId: String) -> Bool {
+        isActive && peerMediaIds.contains(mediaId)
+    }
+
+    func proxyCoverURLForMediaId(_ mediaId: String, size: Int = 600, onlyForPeerTracks: Bool = false) async -> URL? {
+        guard isActive, let creds = credentials, let uid = uidByMediaId[mediaId] else { return nil }
+        if onlyForPeerTracks && !peerMediaIds.contains(mediaId) {
+            return nil
+        }
+        return await service.proxyCoverURL(
+            code: creds.code,
+            uid: uid,
+            participantToken: creds.participantToken,
+            size: size
+        )
+    }
+
+    func fetchProxyLyrics(forSongId songId: String) async -> LyricsList? {
+        guard isActive, let creds = credentials, let uid = uidByMediaId[songId] else { return nil }
+        return await service.fetchProxyLyrics(
+            code: creds.code,
+            uid: uid,
+            participantToken: creds.participantToken
+        )
+    }
+
+    /// Auto-heals transient Cloudflare Tunnel / HTTP stream drops on the guest (max 2 retries per track).
+    func notifyStreamError() async -> Bool {
+        guard isActive, isConnected, shouldPlayLocally, !JamPlaybackOrigin.isApplyingRemoteState else {
+            return false
+        }
+        guard let room, let cur = room.currentTrack, room.playback.isPlaying else {
+            return false
+        }
+        if retryTrackUid != cur.uid {
+            retryTrackUid = cur.uid
+            retryCountForUid = 0
+        }
+        guard retryCountForUid < 2 else { return false }
+        retryCountForUid += 1
+        streamRetryTask?.cancel()
+        let expectedUid = cur.uid
+        streamRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard let self, !Task.isCancelled, self.isActive, self.isConnected else { return }
+            guard let latest = self.room, latest.currentTrack?.uid == expectedUid else { return }
+            self.lastAppliedTrackUid = nil
+            await self.applyRemoteRoom(latest, action: "retry_stream", actorId: nil)
+        }
+        return true
+    }
+
     // MARK: - PlayerService Local Action Interceptors
 
     /// Intercepts tapping a track in Library/Album/Queue while a Jam is active and connected.
@@ -891,17 +985,17 @@ final class JamBridgeSessionManager {
 
             if trackChanged {
                 lastAppliedTrackUid = targetTrack.uid
+                if action != "retry_stream" {
+                    retryTrackUid = targetTrack.uid
+                    retryCountForUid = 0
+                }
 
-                // Fast-paths our own tracks in 0ms; probes getSong.view once for peer tracks.
-                let accessible = await checkSongLocallyAccessible(
-                    targetTrack.songId,
-                    addedById: targetTrack.addedById
-                )
-                guard gen == applyGeneration else { return }
-
+                // Zero pre-probe delay: our own tracks play directly; peer tracks stream via JamBridge raw proxy immediately
+                // (PlayerService.playJamTrack still prefers local download/cache if already on disk!).
+                let isOwnTrack = (targetTrack.addedById == credentials?.participantId) || (songAccessibilityCache[targetTrack.songId] == true)
                 var overrideURL: URL?
                 var overrideHeaders: [String: String] = [:]
-                if !accessible, let creds = credentials,
+                if !isOwnTrack, let creds = credentials,
                    let proxied = await service.proxyStreamRequest(
                        code: creds.code,
                        uid: targetTrack.uid,
@@ -913,10 +1007,13 @@ final class JamBridgeSessionManager {
                 guard gen == applyGeneration else { return }
 
                 if anchor.isPlaying {
+                    let expectedMs = await service.expectedPositionMs(for: anchor)
+                    let initialSec = expectedMs > 600 ? (Double(expectedMs) / 1000.0) : 0
                     do {
                         try await playerService.playJamTrack(
                             tracks: targetSongs,
                             startIndex: snapshot.currentIndex,
+                            initialPositionSec: initialSec,
                             overrideStreamURL: overrideURL,
                             overrideHeaders: overrideHeaders
                         )
@@ -1001,8 +1098,8 @@ final class JamBridgeSessionManager {
         seekCompMs = ((seekCompMs * 3) + elapsedMs) / 4
     }
 
-    /// Waits ~1.5s until `AudioStreaming` has buffered and begun steady output, then issues at most ONE
-    /// catch-up seek ONLY if initial buffering lagged by >= 800ms (never stutters when already aligned).
+    /// Waits until `AudioStreaming` finishes initial buffering (up to ~11s on large FLACs over tunnel) and
+    /// performs ONE accurate catch-up seek right as audio begins flowing if initial buffering lagged by >= 500ms.
     private func scheduleDeferredSeekOncePlaying(
         expectedAnchor: JamPlaybackAnchorDTO,
         trackUid: String,
@@ -1011,26 +1108,25 @@ final class JamBridgeSessionManager {
     ) {
         pendingSeekTask?.cancel()
         pendingSeekTask = Task { [weak self] in
-            for attempt in 0..<5 {
-                let waitMs = attempt == 0 ? 1500 : 650
-                try? await Task.sleep(for: .milliseconds(waitMs))
+            for _ in 0..<24 {
+                try? await Task.sleep(for: .milliseconds(450))
                 guard let self, !Task.isCancelled, self.applyGeneration == gen else { return }
                 guard self.room?.currentTrack?.uid == trackUid,
                       self.room?.playback.isPlaying == true else { return }
                 let ps = self.playerService.state
-                if ps.playbackState == .playing && ps.position >= 0.6 {
+                if ps.playbackState == .playing && ps.position >= 0.25 {
                     let targetMs = await self.service.expectedPositionMs(for: expectedAnchor)
                     if durationMs > 0 && targetMs >= durationMs - 2000 {
                         self.pendingSeekTask = nil
                         return
                     }
                     let localMs = Int((ps.position * 1000.0).rounded())
-                    if abs(localMs - targetMs) >= 800 {
+                    if abs(localMs - targetMs) >= 500 {
                         await JamPlaybackOrigin.$isApplyingRemoteState.withValue(true) {
                             await self.measuredSeek(toMs: targetMs + min(250, self.seekCompMs))
                         }
-                        self.lastSyncAt = Date()
                     }
+                    self.lastSyncAt = Date()
                     self.pendingSeekTask = nil
                     return
                 }
@@ -1090,6 +1186,8 @@ final class JamBridgeSessionManager {
         scheduledPlayTask = nil
         pendingSeekTask?.cancel()
         pendingSeekTask = nil
+        streamRetryTask?.cancel()
+        streamRetryTask = nil
         reactionClearTask?.cancel()
         reactionClearTask = nil
         applyGeneration += 1

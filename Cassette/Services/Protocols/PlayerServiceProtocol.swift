@@ -37,10 +37,11 @@ protocol PlayerServiceProtocol: AnyObject, Sendable {
     func restoreFromOtherDevice() async -> Bool
     /// Ensures the audio engine is genuinely playing `tracks[startIndex]` (avoiding silent `resume()` no-ops).
     func ensureJamPlayback(tracks: [DisplayableSong], startIndex: Int) async throws
-    /// Plays a Jam track with optional JamBridge proxy stream URL + headers when the song is not in the local user's library.
+    /// Plays a Jam track with optional JamBridge proxy stream URL + headers and instant initial seek offset.
     func playJamTrack(
         tracks: [DisplayableSong],
         startIndex: Int,
+        initialPositionSec: TimeInterval,
         overrideStreamURL: URL?,
         overrideHeaders: [String: String]
     ) async throws
@@ -90,6 +91,7 @@ extension PlayerServiceProtocol {
     func playJamTrack(
         tracks: [DisplayableSong],
         startIndex: Int,
+        initialPositionSec: TimeInterval = 0,
         overrideStreamURL: URL?,
         overrideHeaders: [String: String]
     ) async throws {

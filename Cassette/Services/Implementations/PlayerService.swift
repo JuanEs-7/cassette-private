@@ -257,17 +257,26 @@ actor PlayerService: PlayerServiceProtocol {
         try await play(tracks: tracks, startIndex: startIndex, markShuffled: false)
     }
 
-    /// Plays a Jam track directly, using `overrideStreamURL` (JamBridge stream proxy) when the song is
-    /// absent from the user's Navidrome account, or falling back to standard `mediaResolver` resolution.
+    /// Plays a Jam track directly, using local download/cache when present or `overrideStreamURL` (JamBridge raw proxy)
+    /// when the song belongs to another user's Navidrome library, and arms `initialPositionSec` for instant mid-song alignment.
     func playJamTrack(
         tracks: [DisplayableSong],
         startIndex: Int,
+        initialPositionSec: TimeInterval = 0,
         overrideStreamURL: URL?,
         overrideHeaders: [String: String]
     ) async throws {
         guard tracks.indices.contains(startIndex) else { return }
         guard let overrideStreamURL else {
             try await play(tracks: tracks, startIndex: startIndex, markShuffled: false)
+            if initialPositionSec > 0.6 {
+                if audioPlayer.state == .playing && audioPlayer.isSeekable {
+                    audioPlayer.seek(to: initialPositionSec)
+                } else {
+                    pendingRestoreInfo = (seekTime: initialPositionSec, pause: false)
+                }
+                await MainActor.run { state.position = initialPositionSec }
+            }
             return
         }
         guard let serverId = await MainActor.run(body: { serverService.state.activeServer?.id }) else {
@@ -286,8 +295,24 @@ actor PlayerService: PlayerServiceProtocol {
             state.playbackState = .loading
         }
         let song = tracks[startIndex]
-        let source = MediaSource.stream(overrideStreamURL, customHeaders: overrideHeaders)
+        let source: MediaSource
+        if let localDownload = await downloadService.downloadedURL(forSongId: song.id, serverId: serverId) {
+            source = .downloaded(localDownload)
+        } else if let cachedFile = await audioStreamCache.cachedURL(forSongId: song.id, serverId: serverId) {
+            await audioStreamCache.touch(songId: song.id, serverId: serverId)
+            source = .cached(cachedFile)
+        } else {
+            source = .stream(overrideStreamURL, customHeaders: overrideHeaders)
+        }
         await startPlayback(song: song, source: source, serverId: serverId)
+        if initialPositionSec > 0.6 {
+            if audioPlayer.state == .playing && audioPlayer.isSeekable {
+                audioPlayer.seek(to: initialPositionSec)
+            } else {
+                pendingRestoreInfo = (seekTime: initialPositionSec, pause: false)
+            }
+            await MainActor.run { state.position = initialPositionSec }
+        }
     }
 
     // MARK: - Play
@@ -2353,6 +2378,9 @@ actor PlayerService: PlayerServiceProtocol {
             let name = await MainActor.run { state.currentRadio?.name ?? "" }
             await handleLiveStreamFailure(stationName: name, error: nil)
         } else {
+            if let jam = jamSessionManager, await jam.notifyStreamError() {
+                return
+            }
             await MainActor.run { state.playbackState = .error(.timeout) }
         }
     }
@@ -2372,8 +2400,12 @@ actor PlayerService: PlayerServiceProtocol {
     // MARK: - Artwork / NowPlaying helpers
 
     private func resolveArtworkURL(for song: DisplayableSong) async -> URL? {
-        guard let client = try? await serverService.makeSwiftSonicClient() else { return nil }
         let artId = song.coverArtId ?? song.id
+        if let jam = jamSessionManager,
+           let proxyURL = await jam.proxyCoverURLForMediaId(artId, size: 600, onlyForPeerTracks: true) {
+            return proxyURL
+        }
+        guard let client = try? await serverService.makeSwiftSonicClient() else { return nil }
         return client.coverArtURL(id: artId, size: 600)
     }
 

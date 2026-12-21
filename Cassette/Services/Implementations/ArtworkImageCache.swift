@@ -6,6 +6,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Observation
 import OSLog
 #if canImport(UIKit)
 import UIKit
@@ -125,6 +126,9 @@ final class ArtworkImageCache {
     private let session: URLSession
     // Caps in-flight server cover fetches to prevent saturating the TCP connection pool.
     private let fetchGate = CoverFetchGate(limit: 4)
+    /// Optional JamBridge proxy cover resolver for tracks belonging to another participant's Navidrome account.
+    @ObservationIgnored var fallbackCoverURLProvider: ((String, Int) async -> URL?)?
+    @ObservationIgnored var preferFallbackProvider: ((String) -> Bool)?
 
     /// Work already running per cache key, so concurrent callers for the same cover share one
     /// disk read and one server fetch instead of each doing the whole job.
@@ -370,18 +374,31 @@ final class ArtworkImageCache {
 
     private func serverFetch(coverArtId: String, key: String, tier: ArtworkTier) async -> PlatformImage? {
         let maxDim = tier.decodePixels
-        guard let serverURL = await libraryService.coverArtURL(id: coverArtId, size: maxDim) else { return nil }
         let t0 = Date()
-        guard let (data, response) = try? await session.data(from: serverURL) else {
-            Logger.artworkCache.warning("[NET-COVER] failed id=\(coverArtId, privacy: .public) duration=\(Int(Date().timeIntervalSince(t0) * 1000))ms")
-            return nil
+        let tryFallbackFirst = preferFallbackProvider?(coverArtId) == true
+
+        func tryFetchDecode(_ url: URL) async -> (PlatformImage, Data, URLResponse)? {
+            guard let (data, response) = try? await session.data(from: url) else { return nil }
+            let decoded = await Task.detached(priority: .userInitiated) {
+                ArtworkImageCache.thumbnailImage(from: data, maxDimension: maxDim)
+            }.value
+            guard let decoded else { return nil }
+            return (decoded, data, response)
         }
-        // Decode off main thread — handles high-res outliers the server may return.
-        let image = await Task.detached(priority: .userInitiated) {
-            ArtworkImageCache.thumbnailImage(from: data, maxDimension: maxDim)
-        }.value
-        guard let image else {
-            Logger.artworkCache.warning("[NET-COVER] failed (decode) id=\(coverArtId, privacy: .public) duration=\(Int(Date().timeIntervalSince(t0) * 1000))ms")
+
+        var loaded: (PlatformImage, Data, URLResponse)?
+        if tryFallbackFirst, let fbURL = await fallbackCoverURLProvider?(coverArtId, maxDim) {
+            loaded = await tryFetchDecode(fbURL)
+        }
+        if loaded == nil, let serverURL = await libraryService.coverArtURL(id: coverArtId, size: maxDim) {
+            loaded = await tryFetchDecode(serverURL)
+        }
+        if loaded == nil, !tryFallbackFirst, let fbURL = await fallbackCoverURLProvider?(coverArtId, maxDim) {
+            loaded = await tryFetchDecode(fbURL)
+        }
+
+        guard let (image, data, response) = loaded else {
+            Logger.artworkCache.warning("[NET-COVER] failed id=\(coverArtId, privacy: .public) duration=\(Int(Date().timeIntervalSince(t0) * 1000))ms")
             return nil
         }
         Logger.artworkCache.debug("[NET-COVER] done id=\(coverArtId, privacy: .public) tier=\(tier.rawValue, privacy: .public) duration=\(Int(Date().timeIntervalSince(t0) * 1000))ms bytes=\(data.count, privacy: .public)")

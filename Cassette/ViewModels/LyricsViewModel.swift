@@ -141,8 +141,10 @@ final class LyricsViewModel {
             if await tryLoadLyricsFromLyricBridgeFallback() { return }
             state = .empty
         } catch let error as LyricsError {
+            if await tryLoadLyricsFromLyricBridgeFallback() { return }
             state = .error(networkErrorMessage(from: error))
         } catch {
+            if await tryLoadLyricsFromLyricBridgeFallback() { return }
             state = .error(error.localizedDescription)
         }
     }

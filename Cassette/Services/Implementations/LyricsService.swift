@@ -15,10 +15,15 @@ import OSLog
 actor LyricsService {
     private let serverService: any ServerServiceProtocol
     private let modelContainer: ModelContainer
+    private var fallbackLyricsProvider: (@Sendable (String) async -> LyricsList?)?
 
     init(serverService: any ServerServiceProtocol, modelContainer: ModelContainer) {
         self.serverService = serverService
         self.modelContainer = modelContainer
+    }
+
+    func setFallbackLyricsProvider(_ provider: @escaping @Sendable (String) async -> LyricsList?) {
+        fallbackLyricsProvider = provider
     }
 
     // MARK: - Fetch
@@ -39,14 +44,26 @@ actor LyricsService {
 
         do {
             let list = try await client.getLyricsBySongId(id: songId)
-            guard !list.structuredLyrics.isEmpty else {
-                throw LyricsError.notFound
+            if !list.structuredLyrics.isEmpty {
+                await persistLyrics(list, songId: songId, serverId: serverId)
+                return list
             }
-            await persistLyrics(list, songId: songId, serverId: serverId)
-            return list
+            if let fallback = fallbackLyricsProvider,
+               let proxyList = await fallback(songId),
+               !proxyList.structuredLyrics.isEmpty {
+                await persistLyrics(proxyList, songId: songId, serverId: serverId)
+                return proxyList
+            }
+            throw LyricsError.notFound
         } catch let error as LyricsError {
             throw error
         } catch {
+            if let fallback = fallbackLyricsProvider,
+               let proxyList = await fallback(songId),
+               !proxyList.structuredLyrics.isEmpty {
+                await persistLyrics(proxyList, songId: songId, serverId: serverId)
+                return proxyList
+            }
             if let cached = await cachedLyrics(songId: songId, serverId: serverId) {
                 Logger.lyrics.info("Network error, returning cached lyrics — songId=\(songId, privacy: .public)")
                 return cached

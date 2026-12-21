@@ -178,6 +178,16 @@ final class AppContainer {
         await _player.setReplayGainService(replayGainService)
         await _player.crossfadeSettingsDidChange()
         await _player.setJamSessionManager(jamSessionManager)
+        artworkImageCache.fallbackCoverURLProvider = { [weak jamSessionManager] coverId, size in
+            await jamSessionManager?.proxyCoverURLForMediaId(coverId, size: size, onlyForPeerTracks: false)
+        }
+        artworkImageCache.preferFallbackProvider = { [weak jamSessionManager] coverId in
+            jamSessionManager?.isPeerMediaId(coverId) == true
+        }
+        let jamLyricsManager = jamSessionManager
+        await lyricsService.setFallbackLyricsProvider { songId in
+            await jamLyricsManager.fetchProxyLyrics(forSongId: songId)
+        }
         await jamSessionManager.refreshConfigurationFlag()
     }
 }

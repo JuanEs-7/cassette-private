@@ -5,6 +5,7 @@
 
 import Foundation
 import OSLog
+import SwiftSonic
 
 /// Transport abstraction so `JamBridgeService` REST endpoints can be unit-tested offline.
 nonisolated protocol JamBridgeTransportProtocol: Sendable {
@@ -370,8 +371,7 @@ actor JamBridgeService {
         }
         var items = [
             URLQueryItem(name: "token", value: participantToken),
-            URLQueryItem(name: "format", value: "mp3"),
-            URLQueryItem(name: "max_bitrate", value: "320"),
+            URLQueryItem(name: "format", value: "raw"),
         ]
         var headers: [String: String] = [:]
         if let key = cfg.apiKey, !key.isEmpty {
@@ -406,6 +406,97 @@ actor JamBridgeService {
         }
         components.queryItems = items
         return components.url
+    }
+
+    func fetchProxyLyrics(
+        code: String,
+        uid: String,
+        participantToken: String
+    ) async -> LyricsList? {
+        guard let cfg = await currentConfiguration() else { return nil }
+        let cleanCode = Self.normalizeRoomCode(code)
+        guard var components = URLComponents(
+            url: cfg.baseURL.appendingPathComponent("v1/rooms/\(cleanCode)/lyrics/\(uid)"),
+            resolvingAgainstBaseURL: false
+        ) else {
+            return nil
+        }
+        components.queryItems = [URLQueryItem(name: "token", value: participantToken)]
+        guard let url = components.url else { return nil }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 10
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let key = cfg.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+            req.setValue(key, forHTTPHeaderField: "X-API-Key")
+        }
+
+        guard let (data, http) = try? await perform(req),
+              http.statusCode == 200,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+
+        if let listObj = root["lyricsList"],
+           let listData = try? JSONSerialization.data(withJSONObject: listObj),
+           let decoded = try? JSONDecoder().decode(LyricsList.self, from: listData),
+           !decoded.structuredLyrics.isEmpty {
+            return decoded
+        }
+
+        if let plain = root["lyrics_value"] as? String {
+            let trimmed = plain.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, let fallback = Self.parsePlainOrLrcToLyricsList(trimmed) {
+                return fallback
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func parsePlainOrLrcToLyricsList(_ text: String) -> LyricsList? {
+        var lineDicts: [[String: Any]] = []
+        var anyTimestamp = false
+        let pattern = #"^\[(\d{1,3}):(\d{2})(?:[\.:](\d{1,3}))?\](.*)$"#
+        let regex = try? NSRegularExpression(pattern: pattern)
+
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty { continue }
+            let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+            if let match = regex?.firstMatch(in: line, range: nsRange),
+               let mRange = Range(match.range(at: 1), in: line),
+               let sRange = Range(match.range(at: 2), in: line),
+               let txtRange = Range(match.range(at: 4), in: line),
+               let mins = Int(line[mRange]),
+               let secs = Int(line[sRange]) {
+                var millis = 0
+                if match.range(at: 3).location != NSNotFound,
+                   let msRange = Range(match.range(at: 3), in: line) {
+                    let rawMs = String(line[msRange])
+                    let padded = rawMs.padding(toLength: 3, withPad: "0", startingAt: 0)
+                    millis = Int(padded.prefix(3)) ?? 0
+                }
+                let startMs = (mins * 60 + secs) * 1000 + millis
+                let val = String(line[txtRange]).trimmingCharacters(in: .whitespaces)
+                anyTimestamp = true
+                lineDicts.append(["start": startMs, "value": val])
+            } else if !line.hasPrefix("[ti:") && !line.hasPrefix("[ar:") && !line.hasPrefix("[al:") {
+                lineDicts.append(["value": line])
+            }
+        }
+        guard !lineDicts.isEmpty else { return nil }
+        let payload: [String: Any] = [
+            "structuredLyrics": [
+                [
+                    "lang": "und",
+                    "synced": anyTimestamp,
+                    "line": lineDicts,
+                ]
+            ]
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        return try? JSONDecoder().decode(LyricsList.self, from: data)
     }
 
     func connectWebSocket(credentials: JamSessionCredentialsDTO) async throws -> AsyncStream<JamEvent> {
