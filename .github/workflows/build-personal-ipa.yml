@@ -69,6 +69,8 @@ jobs:
         id: package
         env:
           STRIP_WIDGETS: ${{ inputs.strip_widgets || false }}
+          SIDEFEED_URL: ${{ secrets.SIDEFEED_URL }}
+          SIDEFEED_UPLOAD_KEY: ${{ secrets.SIDEFEED_UPLOAD_KEY }}
         run: |
           APP_SRC="$RUNNER_TEMP/Cassette-iOS.xcarchive/Products/Applications/Cassette.app"
           OUT_DIR="$RUNNER_TEMP/ipa-out"
@@ -92,13 +94,19 @@ jobs:
           IPA_SIZE=$(stat -f%z "$OUT_DIR/Cassette-Personal.ipa")
           ls -lh "$OUT_DIR/Cassette-Personal.ipa"
 
+          if [ -n "$SIDEFEED_URL" ] && [ -n "$SIDEFEED_UPLOAD_KEY" ]; then
+            echo "use_sidefeed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_sidefeed=false" >> "$GITHUB_OUTPUT"
+          fi
           echo "bundle_id=$BUNDLE_ID" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "build_num=$BUILD_NUM" >> "$GITHUB_OUTPUT"
           echo "min_os=$MIN_OS" >> "$GITHUB_OUTPUT"
           echo "ipa_size=$IPA_SIZE" >> "$GITHUB_OUTPUT"
 
-      - name: Upload Cassette-Personal.ipa artifact
+      - name: Upload Cassette-Personal.ipa artifact (fallback only when SideFeed is not configured)
+        if: steps.package.outputs.use_sidefeed != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: Cassette-Personal-IPA
