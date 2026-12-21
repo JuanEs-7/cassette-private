@@ -419,31 +419,49 @@ final class JamBridgeSessionManager {
     }
 
     /// Probes whether `songId` is accessible under the user's own Navidrome credentials (cached in RAM).
+    /// Calls the tiny ~300-byte Subsonic `getSong.view` JSON endpoint instead of `stream.view` so it NEVER
+    /// downloads audio bytes or blocks playback.
     func checkSongLocallyAccessible(_ songId: String) async -> Bool {
         if let cached = songAccessibilityCache[songId] {
             return cached
         }
-        guard let libraryService, let url = await libraryService.streamURL(songId: songId) else {
+        guard let libraryService, let streamURL = await libraryService.streamURL(songId: songId),
+              var comps = URLComponents(url: streamURL, resolvingAgainstBaseURL: false) else {
             return true
         }
-        var req = URLRequest(url: url)
+        // Rewrite `/rest/stream` or `/rest/stream.view` -> `/rest/getSong.view` keeping exact Subsonic auth params
+        if comps.path.hasSuffix("/stream.view") {
+            comps.path = String(comps.path.dropLast("/stream.view".count)) + "/getSong.view"
+        } else if comps.path.hasSuffix("/stream") {
+            comps.path = String(comps.path.dropLast("/stream".count)) + "/getSong"
+        } else {
+            return true
+        }
+        var items = (comps.queryItems ?? []).filter { $0.name != "format" && $0.name != "maxBitRate" && $0.name != "f" }
+        items.append(URLQueryItem(name: "f", value: "json"))
+        comps.queryItems = items
+        guard let checkURL = comps.url else { return true }
+
+        var req = URLRequest(url: checkURL)
         req.httpMethod = "GET"
-        req.timeoutInterval = 3.5
-        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        req.timeoutInterval = 3.0
         do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse else {
-                return true
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { return true }
+            if http.statusCode == 403 || http.statusCode == 404 {
+                songAccessibilityCache[songId] = false
+                return false
             }
-            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-            let accessible = (http.statusCode == 200 || http.statusCode == 206)
-                && !contentType.contains("json")
-                && !contentType.contains("xml")
-                && !contentType.contains("html")
-            songAccessibilityCache[songId] = accessible
-            return accessible
+            if http.statusCode == 200,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let sub = json["subsonic-response"] as? [String: Any] {
+                let status = (sub["status"] as? String)?.lowercased() ?? ""
+                let accessible = (status == "ok")
+                songAccessibilityCache[songId] = accessible
+                return accessible
+            }
+            return true
         } catch {
-            // On transient network error, assume accessible so we don't mistakenly proxy local songs
             return true
         }
     }
@@ -459,9 +477,9 @@ final class JamBridgeSessionManager {
 
     // MARK: - PlayerService Local Action Interceptors
 
-    /// Intercepts tapping a track in Library/Album/Queue while a Jam is active.
+    /// Intercepts tapping a track in Library/Album/Queue while a Jam is active and connected.
     func handleLocalPlay(tracks: [DisplayableSong], startIndex: Int) async -> Bool {
-        guard isActive, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
+        guard isActive, isConnected, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
         guard tracks.indices.contains(startIndex) else { return true }
         let selected = tracks[startIndex]
 
@@ -501,10 +519,10 @@ final class JamBridgeSessionManager {
         return true
     }
 
-    /// Authoritative JamBridge model: local pause/resume/seek ONLY emit the WS command
-    /// and wait for the server's scheduled `room_state` anchor so every device fires in sync.
+    /// Authoritative JamBridge model: only intercepts while active AND WebSocket is live
+    /// (never locks out local playback if disconnected or after leaving Jam).
     func handleLocalPause() async -> Bool {
-        guard isActive, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
+        guard isActive, isConnected, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
         guard canControlPlayback else {
             showPermissionDeniedToast()
             return true
@@ -514,7 +532,7 @@ final class JamBridgeSessionManager {
     }
 
     func handleLocalResume() async -> Bool {
-        guard isActive, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
+        guard isActive, isConnected, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
         guard canControlPlayback else {
             showPermissionDeniedToast()
             return true
@@ -524,7 +542,7 @@ final class JamBridgeSessionManager {
     }
 
     func handleLocalSeek(to position: TimeInterval) async -> Bool {
-        guard isActive, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
+        guard isActive, isConnected, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
         guard canControlPlayback else {
             showPermissionDeniedToast()
             return true
@@ -535,7 +553,7 @@ final class JamBridgeSessionManager {
     }
 
     func handleLocalSkipToNext() async -> Bool {
-        guard isActive, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
+        guard isActive, isConnected, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
         guard canControlPlayback else {
             showPermissionDeniedToast()
             return true
@@ -545,7 +563,7 @@ final class JamBridgeSessionManager {
     }
 
     func handleLocalSkipToPrevious() async -> Bool {
-        guard isActive, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
+        guard isActive, isConnected, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
         guard canControlPlayback else {
             showPermissionDeniedToast()
             return true
@@ -555,14 +573,14 @@ final class JamBridgeSessionManager {
     }
 
     func handleLocalEndOfTrack() async -> Bool {
-        guard isActive, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
+        guard isActive, isConnected, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
         guard let uid = room?.currentTrack?.uid else { return false }
         Task { try? await service.sendTrackEnded(uid: uid) }
         return true
     }
 
     func handleLocalAddToQueue(_ songs: [DisplayableSong], playNext: Bool) async -> Bool {
-        guard isActive, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
+        guard isActive, isConnected, !JamPlaybackOrigin.isApplyingRemoteState else { return false }
         guard canEditQueue else {
             showQueueDeniedToast()
             return true
@@ -878,16 +896,10 @@ final class JamBridgeSessionManager {
                 let expectedMs = await service.expectedPositionMs(for: anchor)
 
                 if anchor.isPlaying {
-                    if deltaMs > 25 {
-                        if ps.playbackState == .playing {
-                            await playerService.pause()
-                        }
-                        let localMs = Int((ps.position * 1000.0).rounded())
-                        if abs(localMs - anchor.anchorPositionMs) > 150 {
-                            await playerService.seek(to: Double(anchor.anchorPositionMs) / 1000.0)
-                        }
+                    if deltaMs > 30 && ps.playbackState != .playing {
+                        let waitMs = min(deltaMs, 500)
                         scheduledPlayTask = Task { [weak self] in
-                            try? await Task.sleep(for: .milliseconds(deltaMs))
+                            try? await Task.sleep(for: .milliseconds(waitMs))
                             guard let self, !Task.isCancelled, self.applyGeneration == gen else { return }
                             await JamPlaybackOrigin.$isApplyingRemoteState.withValue(true) {
                                 do {
@@ -896,6 +908,11 @@ final class JamBridgeSessionManager {
                                         startIndex: snapshot.currentIndex
                                     )
                                     self.lastSyncAt = Date()
+                                    self.scheduleDeferredSeekOncePlaying(
+                                        expectedAnchor: anchor,
+                                        trackUid: targetTrack.uid,
+                                        gen: gen
+                                    )
                                 } catch {
                                     Logger.jam.error("JamBridge scheduled resume failed: \(error, privacy: .public)")
                                 }
@@ -914,19 +931,20 @@ final class JamBridgeSessionManager {
                             }
                         }
                         let localMs = Int((ps.position * 1000.0).rounded())
-                        if action == "playback_seek" || abs(localMs - expectedMs) > 350 {
-                            await measuredSeek(toMs: expectedMs + seekCompMs)
+                        if action == "playback_seek" {
+                            await measuredSeek(toMs: expectedMs)
+                        } else if abs(localMs - expectedMs) >= 900 && ps.position > 0.25 {
+                            await measuredSeek(toMs: expectedMs)
                         }
                         lastSyncAt = Date()
                     }
                 } else {
+                    // Never seek AudioStreaming while paused (flushes queue and silences next resume).
+                    // Just pause cleanly and display the exact anchor position until resume.
                     if ps.playbackState == .playing {
                         await playerService.pause()
                     }
-                    let localMs = Int((ps.position * 1000.0).rounded())
-                    if abs(localMs - anchor.anchorPositionMs) > 150 {
-                        await playerService.seek(to: Double(anchor.anchorPositionMs) / 1000.0)
-                    }
+                    ps.position = Double(anchor.anchorPositionMs) / 1000.0
                     lastSyncAt = Date()
                 }
             }
@@ -951,17 +969,17 @@ final class JamBridgeSessionManager {
         pendingSeekTask?.cancel()
         pendingSeekTask = Task { [weak self] in
             for _ in 0..<24 {
-                try? await Task.sleep(for: .milliseconds(200))
+                try? await Task.sleep(for: .milliseconds(250))
                 guard let self, !Task.isCancelled, self.applyGeneration == gen else { return }
                 guard self.room?.currentTrack?.uid == trackUid,
                       self.room?.playback.isPlaying == true else { return }
                 let ps = self.playerService.state
-                if ps.playbackState == .playing && ps.position > 0.12 {
+                if ps.playbackState == .playing && ps.position > 0.25 {
                     let targetMs = await self.service.expectedPositionMs(for: expectedAnchor)
                     let localMs = Int((ps.position * 1000.0).rounded())
-                    if abs(localMs - targetMs) >= 400 {
+                    if abs(localMs - targetMs) >= 900 {
                         await JamPlaybackOrigin.$isApplyingRemoteState.withValue(true) {
-                            await self.measuredSeek(toMs: targetMs + self.seekCompMs)
+                            await self.measuredSeek(toMs: targetMs)
                         }
                         self.lastSyncAt = Date()
                     }
@@ -977,7 +995,7 @@ final class JamBridgeSessionManager {
         driftWatchdogTask?.cancel()
         driftWatchdogTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: .seconds(3))
                 guard let self, !Task.isCancelled else { break }
                 await self.checkAndCorrectDriftIfNeeded()
             }
@@ -992,10 +1010,10 @@ final class JamBridgeSessionManager {
               room.mode == .syncedListen,
               room.playback.isPlaying,
               playerService.state.playbackState == .playing,
-              playerService.state.position > 0.8,
+              playerService.state.position > 1.2,
               scheduledPlayTask == nil,
               pendingSeekTask == nil,
-              Date().timeIntervalSince(lastSyncAt) >= 2.5 else {
+              Date().timeIntervalSince(lastSyncAt) >= 6.0 else {
             return
         }
         let deltaMs = await service.scheduledDelayMs(for: room.playback)
@@ -1007,10 +1025,10 @@ final class JamBridgeSessionManager {
         if durMs > 0 && expectedMs >= durMs - 1500 {
             return
         }
-        if JamClockMath.shouldCorrectDrift(localPosMs: localMs, expectedPosMs: expectedMs, thresholdMs: 400) {
+        if JamClockMath.shouldCorrectDrift(localPosMs: localMs, expectedPosMs: expectedMs, thresholdMs: 900) {
             Logger.jam.debug("JamBridge drift correction: local=\(localMs)ms expected=\(expectedMs)ms")
             await JamPlaybackOrigin.$isApplyingRemoteState.withValue(true) {
-                await measuredSeek(toMs: expectedMs + seekCompMs)
+                await measuredSeek(toMs: expectedMs)
             }
             lastSyncAt = Date()
         }
