@@ -442,17 +442,17 @@ actor JamBridgeService {
         }
 
         self.heartbeatTask = Task { [weak self] in
-            // 5 rapid NTP pings 150ms apart for tight min-RTT calibration, then 1 every 10s
-            for i in 0..<5 {
+            // 3 calm NTP pings 300ms apart for min-RTT calibration, then 1 every 30s (low radio/thermal overhead)
+            for i in 0..<3 {
                 if i > 0 {
-                    try? await Task.sleep(for: .milliseconds(150))
+                    try? await Task.sleep(for: .milliseconds(300))
                 }
                 guard !Task.isCancelled else { return }
                 await self?.sendClockPing()
             }
 
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(10))
+                try? await Task.sleep(for: .seconds(30))
                 guard !Task.isCancelled else { break }
                 await self?.sendClockPing()
             }

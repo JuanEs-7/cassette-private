@@ -103,6 +103,9 @@ nonisolated struct JamTrackInputDTO: Codable, Sendable, Equatable {
     let durationMs: Int
     let coverArtId: String?
     let isrc: String?
+    let streamU: String?
+    let streamT: String?
+    let streamS: String?
 
     init(
         songId: String,
@@ -111,7 +114,10 @@ nonisolated struct JamTrackInputDTO: Codable, Sendable, Equatable {
         album: String? = nil,
         durationMs: Int = 0,
         coverArtId: String? = nil,
-        isrc: String? = nil
+        isrc: String? = nil,
+        streamU: String? = nil,
+        streamT: String? = nil,
+        streamS: String? = nil
     ) {
         self.songId = songId
         self.title = title
@@ -120,6 +126,9 @@ nonisolated struct JamTrackInputDTO: Codable, Sendable, Equatable {
         self.durationMs = max(0, durationMs)
         self.coverArtId = coverArtId
         self.isrc = isrc
+        self.streamU = streamU
+        self.streamT = streamT
+        self.streamS = streamS
     }
 
     init(from song: DisplayableSong) {
@@ -132,6 +141,25 @@ nonisolated struct JamTrackInputDTO: Codable, Sendable, Equatable {
         self.durationMs = song.duration.isFinite && song.duration > 0 ? Int((song.duration * 1000.0).rounded()) : 0
         self.coverArtId = song.coverArtId
         self.isrc = nil
+        self.streamU = nil
+        self.streamT = nil
+        self.streamS = nil
+    }
+
+    func withStreamAuth(u: String?, t: String?, s: String?) -> JamTrackInputDTO {
+        guard let u, !u.isEmpty, let t, !t.isEmpty, let s, !s.isEmpty else { return self }
+        return JamTrackInputDTO(
+            songId: songId,
+            title: title,
+            artist: artist,
+            album: album,
+            durationMs: durationMs,
+            coverArtId: coverArtId,
+            isrc: isrc,
+            streamU: u,
+            streamT: t,
+            streamS: s
+        )
     }
 
     enum CodingKeys: String, CodingKey {
@@ -139,6 +167,9 @@ nonisolated struct JamTrackInputDTO: Codable, Sendable, Equatable {
         case songId = "song_id"
         case durationMs = "duration_ms"
         case coverArtId = "cover_art_id"
+        case streamU = "stream_u"
+        case streamT = "stream_t"
+        case streamS = "stream_s"
     }
 }
 
