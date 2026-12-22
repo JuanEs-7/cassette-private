@@ -36,7 +36,13 @@ protocol PlayerServiceProtocol: AnyObject, Sendable {
     /// On launch or eligible focus, restores the queue saved by another Cassette installation.
     func restoreFromOtherDevice() async -> Bool
     /// Ensures the audio engine is genuinely playing `tracks[startIndex]` (avoiding silent `resume()` no-ops).
-    func ensureJamPlayback(tracks: [DisplayableSong], startIndex: Int) async throws
+    func ensureJamPlayback(
+        tracks: [DisplayableSong],
+        startIndex: Int,
+        initialPositionSec: TimeInterval,
+        overrideStreamURL: URL?,
+        overrideHeaders: [String: String]
+    ) async throws
     /// Plays a Jam track with optional JamBridge proxy stream URL + headers and instant initial seek offset.
     func playJamTrack(
         tracks: [DisplayableSong],
@@ -84,7 +90,13 @@ protocol PlayerServiceProtocol: AnyObject, Sendable {
 extension PlayerServiceProtocol {
     func restoreFromOtherDevice() async -> Bool { false }
     /// Ensures the audio engine is genuinely playing `tracks[startIndex]` (avoiding silent `resume()` no-ops).
-    func ensureJamPlayback(tracks: [DisplayableSong], startIndex: Int) async throws {
+    func ensureJamPlayback(
+        tracks: [DisplayableSong],
+        startIndex: Int,
+        initialPositionSec: TimeInterval = 0,
+        overrideStreamURL: URL? = nil,
+        overrideHeaders: [String: String] = [:]
+    ) async throws {
         try await play(tracks: tracks, startIndex: startIndex)
     }
 

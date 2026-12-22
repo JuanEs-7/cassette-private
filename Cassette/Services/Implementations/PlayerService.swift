@@ -232,8 +232,15 @@ actor PlayerService: PlayerServiceProtocol {
 
     /// Called by JamBridge under `JamPlaybackOrigin.isApplyingRemoteState == true`.
     /// Only calls `audioPlayer.resume()` when AudioStreaming is genuinely `.paused`; otherwise
-    /// re-starts playback cleanly via `play(tracks:startIndex:)` so a cold/stopped engine never stays silent.
-    func ensureJamPlayback(tracks: [DisplayableSong], startIndex: Int) async throws {
+    /// re-starts playback cleanly via `playJamTrack(...)` (preserving peer proxy stream URL & headers!)
+    /// so a cold/stopped engine never hits 404 or stays silent on peer tracks.
+    func ensureJamPlayback(
+        tracks: [DisplayableSong],
+        startIndex: Int,
+        initialPositionSec: TimeInterval = 0,
+        overrideStreamURL: URL? = nil,
+        overrideHeaders: [String: String] = [:]
+    ) async throws {
         guard tracks.indices.contains(startIndex) else { return }
         let targetId = tracks[startIndex].id
         let currentId = await MainActor.run { state.currentTrack?.id }
@@ -254,11 +261,18 @@ actor PlayerService: PlayerServiceProtocol {
                 return
             }
         }
-        try await play(tracks: tracks, startIndex: startIndex, markShuffled: false)
+        try await playJamTrack(
+            tracks: tracks,
+            startIndex: startIndex,
+            initialPositionSec: initialPositionSec,
+            overrideStreamURL: overrideStreamURL,
+            overrideHeaders: overrideHeaders
+        )
     }
 
-    /// Plays a Jam track directly, using local download/cache when present or `overrideStreamURL` (JamBridge raw proxy)
-    /// when the song belongs to another user's Navidrome library, and arms `initialPositionSec` for instant mid-song alignment.
+    /// Plays a Jam track directly, using local download/cache when present or `overrideStreamURL` (JamBridge proxy)
+    /// when the song belongs to another user's Navidrome library, and arms `initialPositionSec` BEFORE `audioPlayer.play`
+    /// so `.playing` state transitions never miss the initial mid-song seek.
     func playJamTrack(
         tracks: [DisplayableSong],
         startIndex: Int,
@@ -267,16 +281,9 @@ actor PlayerService: PlayerServiceProtocol {
         overrideHeaders: [String: String]
     ) async throws {
         guard tracks.indices.contains(startIndex) else { return }
+        let armedSeek: TimeInterval? = initialPositionSec > 0.5 ? initialPositionSec : nil
         guard let overrideStreamURL else {
-            try await play(tracks: tracks, startIndex: startIndex, markShuffled: false)
-            if initialPositionSec > 0.6 {
-                if audioPlayer.state == .playing && audioPlayer.isSeekable {
-                    audioPlayer.seek(to: initialPositionSec)
-                } else {
-                    pendingRestoreInfo = (seekTime: initialPositionSec, pause: false)
-                }
-                await MainActor.run { state.position = initialPositionSec }
-            }
+            try await play(tracks: tracks, startIndex: startIndex, markShuffled: false, initialSeekSec: armedSeek)
             return
         }
         guard let serverId = await MainActor.run(body: { serverService.state.activeServer?.id }) else {
@@ -304,15 +311,7 @@ actor PlayerService: PlayerServiceProtocol {
         } else {
             source = .stream(overrideStreamURL, customHeaders: overrideHeaders)
         }
-        await startPlayback(song: song, source: source, serverId: serverId)
-        if initialPositionSec > 0.6 {
-            if audioPlayer.state == .playing && audioPlayer.isSeekable {
-                audioPlayer.seek(to: initialPositionSec)
-            } else {
-                pendingRestoreInfo = (seekTime: initialPositionSec, pause: false)
-            }
-            await MainActor.run { state.position = initialPositionSec }
-        }
+        await startPlayback(song: song, source: source, serverId: serverId, initialSeekSec: armedSeek)
     }
 
     // MARK: - Play
@@ -336,7 +335,12 @@ actor PlayerService: PlayerServiceProtocol {
         originalQueueOrder = tracks
     }
 
-    private func play(tracks: [DisplayableSong], startIndex: Int, markShuffled: Bool) async throws {
+    private func play(
+        tracks: [DisplayableSong],
+        startIndex: Int,
+        markShuffled: Bool,
+        initialSeekSec: TimeInterval? = nil
+    ) async throws {
         guard tracks.indices.contains(startIndex) else { return }
 
         // Resolve the target server BEFORE mutating any queue/shuffle state, so an early failure
@@ -387,10 +391,15 @@ actor PlayerService: PlayerServiceProtocol {
             throw error
         }
 
-        await startPlayback(song: song, source: source, serverId: serverId)
+        await startPlayback(song: song, source: source, serverId: serverId, initialSeekSec: initialSeekSec)
     }
 
-    private func startPlayback(song: DisplayableSong, source: MediaSource, serverId: UUID) async {
+    private func startPlayback(
+        song: DisplayableSong,
+        source: MediaSource,
+        serverId: UUID,
+        initialSeekSec: TimeInterval? = nil
+    ) async {
         // Record the previous track before transitioning (state.currentTrack still holds it here).
         await recordCurrentTrackPlayback(trigger: wasTrackCompletedNaturally ? "track_completed" : "user_skipped")
         wasTrackCompletedNaturally = false
@@ -430,7 +439,7 @@ actor PlayerService: PlayerServiceProtocol {
             }
 
             let cacheStreamURL: URL?
-            if cacheFormat == .matchStream {
+            if cacheFormat == .matchStream || streamURL.path.contains("/v1/rooms/") {
                 cacheStreamURL = streamURL
             } else {
                 cacheStreamURL = (try? await serverService.makeSwiftSonicClient())?.streamURL(
@@ -474,9 +483,13 @@ actor PlayerService: PlayerServiceProtocol {
         stopProgressTimer()
         liveStreamStallTask?.cancel()
         liveStreamStallTask = nil
-        let startingPosition = pendingRestoreInfo?.seekTime ?? 0
+        let startingPosition = initialSeekSec ?? pendingRestoreInfo?.seekTime ?? 0
         currentSource = source
-        pendingRestoreInfo = nil
+        if let initialSeekSec, initialSeekSec > 0.5 {
+            pendingRestoreInfo = (seekTime: initialSeekSec, pause: false)
+        } else {
+            pendingRestoreInfo = nil
+        }
         // Starting a new track can interrupt a muted parking play (end-of-queue rewind)
         // without going through resume()/stop() — cancel the deferred pause and unmute,
         // otherwise the new track would start silent or get paused 150 ms in.
@@ -517,7 +530,7 @@ actor PlayerService: PlayerServiceProtocol {
         await MainActor.run {
             state.currentTrack = song
             state.duration = duration
-            state.position = 0
+            state.position = startingPosition
             state.playbackState = .playing
             state.isPlaybackAvailable = true
         }
@@ -1026,6 +1039,9 @@ actor PlayerService: PlayerServiceProtocol {
     /// parallel fetches when tracks advance rapidly. Errors are swallowed — natural queue
     /// end is the graceful fallback.
     private func evaluateAutoExtend() async {
+        if let jam = jamSessionManager, await MainActor.run(body: { jam.isActive }) {
+            return
+        }
         let (isEnabled, repeatMode, currentRadio, remaining, queueIds, seedTrackId) = await MainActor.run {
             let remaining = state.queue.count - state.currentIndex - 1
             return (state.isAutoExtendEnabled, state.repeatMode, state.currentRadio, remaining, Set(state.queue.map(\.id)), state.currentTrack?.id)
@@ -2363,10 +2379,23 @@ actor PlayerService: PlayerServiceProtocol {
                 let name = await MainActor.run { state.currentRadio?.name ?? "" }
                 await handleLiveStreamFailure(stationName: name, error: nil)
             } else {
+                if let jam = jamSessionManager,
+                   await jam.notifyStreamError(errorDescription: "engine_state_error") {
+                    return
+                }
                 await MainActor.run { state.playbackState = .error(.timeout) }
             }
         default:
             break
+        }
+    }
+
+    func handlePrematureStreamStop(reason: String, progress: Double, duration: Double) async {
+        if let jam = jamSessionManager,
+           await jam.notifyStreamError(
+               errorDescription: "\(reason)(pos=\(String(format: "%.2f", progress)),dur=\(String(format: "%.2f", duration)))"
+           ) {
+            return
         }
     }
 
@@ -2790,9 +2819,20 @@ final class AudioStreamingDelegate: AudioPlayerDelegate, @unchecked Sendable {
         duration: Double
     ) {
         AudioSessionLog.log("[ENGINE] finished stopReason=\(stopReason) progress=\(progress)s duration=\(duration)s")
+        guard let service else { return }
+        if stopReason == .error {
+            Task {
+                await service.handlePrematureStreamStop(
+                    reason: "finish_error",
+                    progress: progress,
+                    duration: duration
+                )
+            }
+            return
+        }
         // Only natural completions (eof) trigger end-of-track handling.
         // User-initiated play() or stop() arrive with .userAction / .none.
-        guard let service, stopReason == .eof else { return }
+        guard stopReason == .eof else { return }
         Task { await service.handleEndOfTrack() }
     }
 

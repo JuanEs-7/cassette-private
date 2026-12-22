@@ -359,7 +359,8 @@ actor JamBridgeService {
     func proxyStreamRequest(
         code: String,
         uid: String,
-        participantToken: String
+        participantToken: String,
+        format: String = "jam_mp3"
     ) async -> (url: URL, headers: [String: String])? {
         guard let cfg = await currentConfiguration() else { return nil }
         let cleanCode = Self.normalizeRoomCode(code)
@@ -371,7 +372,7 @@ actor JamBridgeService {
         }
         var items = [
             URLQueryItem(name: "token", value: participantToken),
-            URLQueryItem(name: "format", value: "jam_mp3"),
+            URLQueryItem(name: "format", value: format),
         ]
         var headers: [String: String] = [:]
         if let key = cfg.apiKey, !key.isEmpty {
