@@ -198,7 +198,13 @@ private struct CoverArtViewContent: View {
                 cachedImage = nil
                 displayedId = nil
             }
-            let fallbackURL = await container?.libraryService.coverArtURL(id: id, size: size)
+            var fallbackURL: URL?
+            if container?.jamSessionManager.isPeerMediaId(id) == true {
+                fallbackURL = await container?.jamSessionManager.proxyCoverURLForMediaId(id, size: size ?? 600, onlyForPeerTracks: false)
+            }
+            if fallbackURL == nil {
+                fallbackURL = await container?.libraryService.coverArtURL(id: id, size: size)
+            }
             guard !Task.isCancelled else { return }
             url = fallbackURL
         }

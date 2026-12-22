@@ -168,6 +168,7 @@ final class JamBridgeSessionManager {
             suppressNextWelcomeApply = true
             hasCalibratedClock = false
             await openStream(credentials: creds, applyInitialSnapshot: false)
+            sendDiag("jam_started", data: ["code": creds.code, "q_len": "\(creds.room.queue.count)"])
             toastService.showConfirmation(String(localized: "Jam started — \(JamBridgeService.formatDisplayCode(creds.code))"))
         } catch {
             lastErrorMessage = Self.describe(error)
@@ -199,6 +200,7 @@ final class JamBridgeSessionManager {
             suppressNextWelcomeApply = false
             hasCalibratedClock = false
             await openStream(credentials: creds, applyInitialSnapshot: true)
+            sendDiag("jam_joined", data: ["code": creds.code, "q_len": "\(creds.room.queue.count)"])
             toastService.showConfirmation(String(localized: "Joined Jam — \(creds.room.name)"))
         } catch {
             lastErrorMessage = Self.describe(error)
@@ -582,16 +584,52 @@ final class JamBridgeSessionManager {
     }
 
     func fetchProxyLyrics(forSongId songId: String) async -> LyricsList? {
-        guard isActive, let creds = credentials, let uid = uidByMediaId[songId] else { return nil }
-        return await service.fetchProxyLyrics(
+        guard isActive, let creds = credentials, let uid = uidByMediaId[songId] else {
+            sendDiag("lyrics_uid_miss", level: "warn", data: ["song_id": songId])
+            return nil
+        }
+        let res = await service.fetchProxyLyrics(
             code: creds.code,
             uid: uid,
             participantToken: creds.participantToken
         )
+        sendDiag(
+            "lyrics_proxy_res",
+            data: [
+                "song_id": songId,
+                "uid": uid,
+                "found": res != nil ? "true" : "false",
+                "tracks": "\(res?.structuredLyrics.count ?? 0)",
+            ]
+        )
+        return res
+    }
+
+    func sendDiag(_ event: String, level: String = "info", data: [String: String] = [:]) {
+        let code = credentials?.code
+        let pid = credentials?.participantId
+        Task {
+            await service.sendClientDiag(
+                event: event,
+                level: level,
+                roomCode: code,
+                participantId: pid,
+                data: data
+            )
+        }
     }
 
     /// Auto-heals transient Cloudflare Tunnel / HTTP stream drops on the guest (max 2 retries per track).
-    func notifyStreamError() async -> Bool {
+    func notifyStreamError(errorDescription: String = "unknown") async -> Bool {
+        sendDiag(
+            "stream_error",
+            level: "error",
+            data: [
+                "err": errorDescription,
+                "uid": room?.currentTrack?.uid ?? "",
+                "pos_sec": String(format: "%.2f", playerService.state.position),
+            ]
+        )
         guard isActive, isConnected, shouldPlayLocally, !JamPlaybackOrigin.isApplyingRemoteState else {
             return false
         }
@@ -606,10 +644,12 @@ final class JamBridgeSessionManager {
         retryCountForUid += 1
         streamRetryTask?.cancel()
         let expectedUid = cur.uid
+        let attemptNum = retryCountForUid
         streamRetryTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(1200))
             guard let self, !Task.isCancelled, self.isActive, self.isConnected else { return }
             guard let latest = self.room, latest.currentTrack?.uid == expectedUid else { return }
+            self.sendDiag("stream_retry", level: "warn", data: ["uid": expectedUid, "attempt": "\(attemptNum)"])
             self.lastAppliedTrackUid = nil
             await self.applyRemoteRoom(latest, action: "retry_stream", actorId: nil)
         }
@@ -1009,6 +1049,19 @@ final class JamBridgeSessionManager {
                 if anchor.isPlaying {
                     let expectedMs = await service.expectedPositionMs(for: anchor)
                     let initialSec = expectedMs > 600 ? (Double(expectedMs) / 1000.0) : 0
+                    sendDiag(
+                        "track_load",
+                        data: [
+                            "uid": targetTrack.uid,
+                            "song_id": targetTrack.songId,
+                            "title": targetTrack.title,
+                            "source": isOwnTrack ? "local_lib" : "jam_mp3_proxy",
+                            "initial_sec": String(format: "%.2f", initialSec),
+                            "expected_ms": "\(expectedMs)",
+                            "ntp_ms": "\(clockOffsetMs)",
+                            "action": action ?? "none",
+                        ]
+                    )
                     do {
                         try await playerService.playJamTrack(
                             tracks: targetSongs,
@@ -1027,6 +1080,11 @@ final class JamBridgeSessionManager {
                             )
                         }
                     } catch {
+                        sendDiag(
+                            "track_load_err",
+                            level: "error",
+                            data: ["uid": targetTrack.uid, "err": "\(error)"]
+                        )
                         Logger.jam.error("JamBridge failed starting track \(targetTrack.songId, privacy: .public): \(error, privacy: .public)")
                     }
                 } else {
@@ -1121,7 +1179,17 @@ final class JamBridgeSessionManager {
                         return
                     }
                     let localMs = Int((ps.position * 1000.0).rounded())
-                    if abs(localMs - targetMs) >= 500 {
+                    let didSeek = abs(localMs - targetMs) >= 500
+                    self.sendDiag(
+                        "post_open_catchup",
+                        data: [
+                            "uid": trackUid,
+                            "local_ms": "\(localMs)",
+                            "expected_ms": "\(targetMs)",
+                            "did_seek": didSeek ? "true" : "false",
+                        ]
+                    )
+                    if didSeek {
                         await JamPlaybackOrigin.$isApplyingRemoteState.withValue(true) {
                             await self.measuredSeek(toMs: targetMs + min(250, self.seekCompMs))
                         }

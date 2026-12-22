@@ -2378,7 +2378,8 @@ actor PlayerService: PlayerServiceProtocol {
             let name = await MainActor.run { state.currentRadio?.name ?? "" }
             await handleLiveStreamFailure(stationName: name, error: nil)
         } else {
-            if let jam = jamSessionManager, await jam.notifyStreamError() {
+            if let jam = jamSessionManager,
+               await jam.notifyStreamError(errorDescription: "\(error) (\(error.localizedDescription))") {
                 return
             }
             await MainActor.run { state.playbackState = .error(.timeout) }

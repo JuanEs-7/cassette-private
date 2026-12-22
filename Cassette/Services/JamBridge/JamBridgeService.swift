@@ -371,7 +371,7 @@ actor JamBridgeService {
         }
         var items = [
             URLQueryItem(name: "token", value: participantToken),
-            URLQueryItem(name: "format", value: "raw"),
+            URLQueryItem(name: "format", value: "jam_mp3"),
         ]
         var headers: [String: String] = [:]
         if let key = cfg.apiKey, !key.isEmpty {
@@ -421,7 +421,11 @@ actor JamBridgeService {
         ) else {
             return nil
         }
-        components.queryItems = [URLQueryItem(name: "token", value: participantToken)]
+        var items = [URLQueryItem(name: "token", value: participantToken)]
+        if let key = cfg.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+            items.append(URLQueryItem(name: "api_key", value: key))
+        }
+        components.queryItems = items
         guard let url = components.url else { return nil }
 
         var req = URLRequest(url: url)
@@ -663,6 +667,43 @@ actor JamBridgeService {
 
     func sendEndRoom() async throws {
         try await sendJSONObject(["type": "end_room"])
+    }
+
+    /// Delivers sanitized client telemetry to JamBridge (`/data/jambridge_diag.jsonl`) over WS or HTTP fallback.
+    func sendClientDiag(
+        event: String,
+        level: String = "info",
+        roomCode: String? = nil,
+        participantId: String? = nil,
+        data: [String: String] = [:]
+    ) async {
+        if wsTask != nil {
+            do {
+                try await sendJSONObject([
+                    "type": "client_log",
+                    "event": event,
+                    "level": level,
+                    "data": data,
+                ])
+                return
+            } catch {
+                // Fall back to HTTP POST /v1/diag below
+            }
+        }
+        guard let cfg = await currentConfiguration() else { return }
+        var req = makeRequest(baseURL: cfg.baseURL, apiKey: cfg.apiKey, path: "v1/diag", method: "POST")
+        req.timeoutInterval = 5
+        var body: [String: Any] = [
+            "source": "client:\(JamDeviceType.current.rawValue)",
+            "event": event,
+            "level": level,
+            "device": "\(JamDeviceType.current.rawValue):\(cfg.displayName)",
+            "data": data,
+        ]
+        if let roomCode { body["room"] = roomCode }
+        if let participantId { body["pid"] = participantId }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        _ = try? await perform(req)
     }
 
     // MARK: - Internals
