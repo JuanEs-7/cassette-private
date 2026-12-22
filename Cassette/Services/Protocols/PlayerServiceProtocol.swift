@@ -94,8 +94,6 @@ extension PlayerServiceProtocol {
     func livePlaybackPositionMs() async -> Int {
         await MainActor.run { max(0, Int((state.position * 1000.0).rounded())) }
     }
-    /// Sample-accurate live CoreAudio playback position in milliseconds, bypassing the 500ms UI progress timer.
-    func livePlaybackPositionMs() async -> Int
     /// Ensures the audio engine is genuinely playing `tracks[startIndex]` (avoiding silent `resume()` no-ops).
     func ensureJamPlayback(
         tracks: [DisplayableSong],
