@@ -230,6 +230,25 @@ actor PlayerService: PlayerServiceProtocol {
         jamSessionManager = manager
     }
 
+    /// Sample-accurate live CoreAudio playback position in milliseconds (`audioPlayer.progress` minus hardware output latency),
+    /// bypassing the 500ms `startProgressTimer` quantization interval for `<2ms` Jam synchronization.
+    func livePlaybackPositionMs() async -> Int {
+        if audioPlayer.state == .playing || audioPlayer.state == .paused {
+            let rawSec = audioPlayer.progress
+            if rawSec.isFinite && rawSec >= 0 {
+                #if os(iOS)
+                let outLatSec = min(0.4, max(0, AVAudioSession.sharedInstance().outputLatency))
+                #else
+                let outLatSec: Double = 0
+                #endif
+                let acousticSec = max(0, rawSec - outLatSec)
+                return Int((acousticSec * 1000.0).rounded())
+            }
+        }
+        let fallback = await MainActor.run { state.position }
+        return max(0, Int((fallback * 1000.0).rounded()))
+    }
+
     /// Called by JamBridge under `JamPlaybackOrigin.isApplyingRemoteState == true`.
     /// Only calls `audioPlayer.resume()` when AudioStreaming is genuinely `.paused`; otherwise
     /// re-starts playback cleanly via `playJamTrack(...)` (preserving peer proxy stream URL & headers!)
