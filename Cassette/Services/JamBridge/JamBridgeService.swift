@@ -277,11 +277,17 @@ actor JamBridgeService {
             initial_playing: initialPlaying
         )
         req.httpBody = try JSONEncoder().encode(body)
+        let t1Ms = Int64(Date().timeIntervalSince1970 * 1000)
         let (data, http) = try await perform(req)
+        let t4Ms = Int64(Date().timeIntervalSince1970 * 1000)
         guard http.statusCode == 200 else {
             throw mapHTTPError(statusCode: http.statusCode, data: data)
         }
-        return try decode(JamSessionCredentialsDTO.self, from: data)
+        let creds = try decode(JamSessionCredentialsDTO.self, from: data)
+        if creds.room.serverTimeMs > 0 {
+            clockOffsetMs = creds.room.serverTimeMs - ((t1Ms + t4Ms) / 2)
+        }
+        return creds
     }
 
     func previewRoom(code: String) async throws -> JamRoomPreviewDTO {
@@ -309,11 +315,17 @@ actor JamBridgeService {
             participant_token: participantToken
         )
         req.httpBody = try JSONEncoder().encode(body)
+        let t1Ms = Int64(Date().timeIntervalSince1970 * 1000)
         let (data, http) = try await perform(req)
+        let t4Ms = Int64(Date().timeIntervalSince1970 * 1000)
         guard http.statusCode == 200 else {
             throw mapHTTPError(statusCode: http.statusCode, data: data)
         }
-        return try decode(JamSessionCredentialsDTO.self, from: data)
+        let creds = try decode(JamSessionCredentialsDTO.self, from: data)
+        if creds.room.serverTimeMs > 0 {
+            clockOffsetMs = creds.room.serverTimeMs - ((t1Ms + t4Ms) / 2)
+        }
+        return creds
     }
 
     func leaveRoomRest(code: String, participantToken: String) async throws {
@@ -572,9 +584,10 @@ actor JamBridgeService {
         try await sendJSONObject(["type": "sync_request"])
     }
 
-    func sendPlay(positionMs: Int? = nil) async throws {
+    func sendPlay(positionMs: Int? = nil, clientServerTimeMs: Int64? = nil) async throws {
         var msg: [String: Any] = ["type": "playback_play"]
         if let positionMs { msg["position_ms"] = max(0, positionMs) }
+        if let clientServerTimeMs { msg["client_server_time_ms"] = clientServerTimeMs }
         try await sendJSONObject(msg)
     }
 
@@ -584,8 +597,10 @@ actor JamBridgeService {
         try await sendJSONObject(msg)
     }
 
-    func sendSeek(positionMs: Int) async throws {
-        try await sendJSONObject(["type": "playback_seek", "position_ms": max(0, positionMs)])
+    func sendSeek(positionMs: Int, clientServerTimeMs: Int64? = nil) async throws {
+        var msg: [String: Any] = ["type": "playback_seek", "position_ms": max(0, positionMs)]
+        if let clientServerTimeMs { msg["client_server_time_ms"] = clientServerTimeMs }
+        try await sendJSONObject(msg)
     }
 
     func sendNext() async throws {
